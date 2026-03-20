@@ -32,6 +32,7 @@ class SmokeStepResult:
     error: str | None = None
     executed_on_surface: str | None = None
     model_invariant_ok: bool = True
+    model_only: bool = False
 
 
 @dataclass
@@ -94,9 +95,12 @@ def run_smoke_tests(
         result = _run_roundtrip(spec, registry, rt, surface)
         report.results.append(result)
         if result.passed:
-            report.passed += 1
-        elif result.error and "No stub" in result.error:
-            report.skipped += 1
+            # A roundtrip with only model-only steps counts as skipped
+            has_real_step = any(not s.model_only for s in result.steps)
+            if has_real_step:
+                report.passed += 1
+            else:
+                report.skipped += 1
         else:
             report.failed += 1
 
@@ -116,25 +120,31 @@ def _run_roundtrip(
     result = SmokeResult(roundtrip=rt)
 
     for step in rt.steps:
-        # Check which surface to use
-        available = registry.surfaces_for(step.action)
-        if not available:
-            result.error = f"No stub registered for action '{step.action}'"
-            result.steps.append(SmokeStepResult(
-                action=step.action,
-                choices=step.nondet_choices,
-                success=False,
-                error=result.error,
-            ))
-            return result
-
-        target = surface if surface and surface in available else available[0]
-
-        # Update model state
+        # Update model state first (always, regardless of stub availability)
         model.apply_action(step.action, step.nondet_choices)
 
         # Check model invariants
         violation = model.check_invariants()
+
+        # Check which surface to use
+        available = registry.surfaces_for(step.action)
+        if not available:
+            # Model-only step: no stub, just track model state and continue
+            step_result = SmokeStepResult(
+                action=step.action,
+                choices=step.nondet_choices,
+                success=True,
+                model_only=True,
+                model_invariant_ok=violation is None,
+            )
+            result.steps.append(step_result)
+
+            if violation is not None:
+                result.error = f"Invariant '{violation}' violated after '{step.action}'"
+                return result
+            continue
+
+        target = surface if surface and surface in available else available[0]
 
         # Execute via driver
         bound_action = registry.get(step.action, target)
