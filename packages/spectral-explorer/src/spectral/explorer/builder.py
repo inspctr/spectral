@@ -2,7 +2,9 @@
 
 Translates:
   - Each action → @rule (with strategies from `any` bindings)
-  - Each guard → checked inside the rule (with assume())
+  - State-only guards → @precondition (checked before input generation)
+  - Choice-dependent guards → assume() (checked after generation)
+  - Dynamic nondet emptiness → @precondition (skip if domain empty)
   - Each `always assertion` → @invariant
   - Init block → initialize()
 
@@ -10,12 +12,14 @@ Nondeterministic choices are split into:
   - Static domains (e.g. `any x in [1,2,3]`) → Hypothesis strategies
   - Dynamic domains (e.g. `any name in items`) → resolved from model state at runtime
 
-The state machine tracks model state in parallel with the real system
-(via the driver registry) and checks invariants after each step.
+Performance: precondition() tells Hypothesis to skip inapplicable rules before
+generating inputs, avoiding the filter_too_much health check issue that occurs
+when assume() rejects most generated inputs.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import random
 from typing import Any
@@ -25,13 +29,69 @@ from hypothesis.stateful import (
     RuleBasedStateMachine,
     initialize,
     invariant,
+    precondition,
     rule,
 )
 
-from spectral.core.types import ActionDef, FizzSpec, Surface
+from spectral.core.types import ActionDef, FizzSpec, NondetChoice, Surface
 from spectral.driver.base import DriverRegistry
 from spectral.explorer.model import ModelState
-from spectral.explorer.strategies import nondets_to_strategies
+from spectral.explorer.strategies import is_static_domain, nondets_to_strategies
+
+
+def _guard_references_nondets(guard_expr: str, nondet_vars: set[str]) -> bool:
+    """Check if a guard expression references any nondet choice variables.
+
+    Uses AST analysis to find Name nodes matching nondet variable names.
+    """
+    if not nondet_vars:
+        return False
+    try:
+        tree = ast.parse(guard_expr, mode="eval")
+    except SyntaxError:
+        return True  # Can't parse — assume it does for safety
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in nondet_vars:
+            return True
+    return False
+
+
+def _make_precondition_check(
+    action: ActionDef,
+    dynamic_nondets: list[NondetChoice],
+    guard_is_state_only: bool,
+) -> Any:
+    """Create a precondition function for an action.
+
+    Checks:
+    1. All dynamic nondet domains are non-empty in current state
+    2. If the guard only references state vars (not choices), evaluates it
+    """
+    action_name = action.name
+    guard_expr = action.guard if guard_is_state_only else None
+
+    def check(self: Any) -> bool:
+        state = dict(self._model._state)
+
+        # Check dynamic nondet domains are non-empty
+        for nd in dynamic_nondets:
+            try:
+                domain = eval(nd.domain_expr, {"__builtins__": __builtins__}, state)
+                if not list(domain):
+                    return False
+            except Exception:
+                return False
+
+        # Check state-only guard
+        if guard_expr is not None:
+            try:
+                return bool(eval(guard_expr, {"__builtins__": __builtins__}, state))
+            except Exception:
+                return False
+
+        return True
+
+    return check
 
 
 def build_state_machine(
@@ -69,7 +129,24 @@ def build_state_machine(
     for action in actions:
         static_strategies, dynamic_nondets = nondets_to_strategies(action.nondets)
 
-        method = _make_rule(action, registry, surfaces, dynamic_nondets)
+        # Determine if the guard only depends on model state (no nondet vars)
+        nondet_vars = {nd.variable for nd in action.nondets}
+        guard_is_state_only = (
+            action.guard is not None
+            and not _guard_references_nondets(action.guard, nondet_vars)
+        )
+
+        # Create the rule method — only use assume() for choice-dependent guards
+        has_choice_guard = (
+            action.guard is not None and not guard_is_state_only
+        )
+        method = _make_rule(action, registry, surfaces, dynamic_nondets, has_choice_guard)
+
+        # Add precondition if there are dynamic nondets or state-only guards
+        needs_precondition = bool(dynamic_nondets) or guard_is_state_only
+        if needs_precondition:
+            check = _make_precondition_check(action, dynamic_nondets, guard_is_state_only)
+            method = precondition(check)(method)
 
         # Apply static strategies as rule kwargs
         ruled = rule(**static_strategies)(method)
@@ -103,11 +180,13 @@ def _make_rule(
     registry: DriverRegistry,
     surfaces: list[Surface] | None,
     dynamic_nondets: list[Any],
+    has_choice_guard: bool,
 ) -> Any:
     """Create a rule method that updates model AND drives the real system.
 
     Dynamic nondet choices are resolved from model state at runtime.
-    Guards are checked via assume() so Hypothesis skips invalid combinations.
+    Only choice-dependent guards use assume() — state-only guards are
+    handled by precondition() for efficiency.
     """
 
     def method(self: Any, **kwargs: Any) -> None:
@@ -124,12 +203,13 @@ def _make_rule(
                 domain_list = []
 
             # If domain is empty, skip this action
+            # (precondition should catch this, but belt-and-suspenders)
             assume(len(domain_list) > 0)
             # Pick a random element (Hypothesis controls the seed)
             kwargs[nd.variable] = random.choice(domain_list)
 
-        # Check guard with resolved choices
-        if action.guard is not None:
+        # Check choice-dependent guard with resolved choices
+        if has_choice_guard and action.guard is not None:
             env = {**self._model._state, **kwargs}
             try:
                 guard_ok = bool(eval(action.guard, {"__builtins__": __builtins__}, env))

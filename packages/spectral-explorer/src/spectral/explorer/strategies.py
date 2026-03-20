@@ -53,8 +53,11 @@ def nondet_to_strategy(nd: NondetChoice) -> st.SearchStrategy[Any]:
         )
 
     # Special case: [True, False] → booleans
-    if set(domain_list) == {True, False}:
-        return st.booleans()
+    try:
+        if set(domain_list) == {True, False}:
+            return st.booleans()
+    except TypeError:
+        pass  # domain contains unhashable types (e.g. lists)
 
     return st.sampled_from(domain_list)
 

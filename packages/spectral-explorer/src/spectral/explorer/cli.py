@@ -314,7 +314,7 @@ def explore(
     Model-only (no stubs, no cluster):
         spectral-explore explore --spec spec.fizz
     """
-    from hypothesis import settings as h_settings
+    from hypothesis import HealthCheck, settings as h_settings
 
     from spectral.explorer.builder import build_state_machine
 
@@ -334,6 +334,7 @@ def explore(
         max_examples=max_examples,
         stateful_step_count=stateful_step_count,
         deadline=None,
+        suppress_health_check=[HealthCheck.filter_too_much],
     )
 
     try:
