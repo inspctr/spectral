@@ -77,7 +77,7 @@ possible.
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Static nondets become strategies, dynamic nondets resolved at runtime |
+| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Static nondets → strategies, dynamic nondets resolved at runtime |
 | `model.py` | Done | Model state tracker: initialize, apply_action, check_invariants, is_action_enabled |
 | `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
@@ -229,7 +229,7 @@ spectral/
 - **Transpilable Python subset**: AST-validated `.fizz` bodies reject imports, lambdas, arbitrary calls, etc. Keeps TLA+/Quint/Alloy transpilation open.
 - **Static vs dynamic nondets**: `any x in [1,2,3]` becomes a Hypothesis strategy; `any name in items` is resolved from model state at runtime via `random.choice()`.
 - **Roundtrip extraction**: BFS finds minimal cycles (e.g., Create→Delete) in the state graph for stub smoke tests, avoiding full exploration.
-- **Guards as `assume()`**: Hypothesis skips invalid action combinations rather than crashing.
+- **Guards as `precondition()` + `assume()`**: AST analysis splits guards — state-only guards become `@precondition` (Hypothesis skips the rule entirely before generating inputs), choice-dependent guards use `assume()`. This solved a critical `filter_too_much` issue with complex models (33 actions).
 - **Project config (`spectral.toml`)**: Surface-agnostic project setup. Each surface has its own stubs and config params. No platform-specific coupling in the framework.
 - **Model-only actions**: Actions without stubs continue in smoke tests — model state is updated, real execution is skipped. Represents things the real system does automatically (e.g., operator reconciliation).
 - **Configurable CLI binary**: `KubeConfig.binary` defaults to `oc`, supports `kubectl` or any compatible binary. Login credentials (user/password or token) configurable in spectral.toml.
@@ -249,6 +249,11 @@ with OpenShift GitOps operator v1.20.0 (March 2026).
 - 9 multi-step roundtrips involving CreateArgoCD in non-default namespace — all PASS (including ~30s wait for ArgoCD availability on first creation)
 - 49 `oc` commands executed total across 16 roundtrips
 - Model-only steps (OperatorReconcile, DisableDefaultInstance, SetNamespaceResourceQuota) correctly skipped real execution while updating model state
+
+**Hypothesis exploration** also verified against the same cluster:
+- 20 examples × 5 steps with live stubs — all pass (~3 min)
+- 100 examples × 10 steps model-only — all pass (~53s)
+- `precondition()` optimization eliminated the `filter_too_much` failures that previously made exploration impossible with the 33-action model
 
 ---
 
