@@ -71,6 +71,7 @@ def run_smoke_tests(
     max_roundtrips: int = 20,
     init_only: bool = False,
     surface: Surface | None = None,
+    rt_filter: str = "all",
 ) -> SmokeReport:
     """Extract roundtrips from the spec and execute them as smoke tests.
 
@@ -81,13 +82,17 @@ def run_smoke_tests(
         max_roundtrips: Max number of roundtrips to test.
         init_only: Only test roundtrips that return to initial state.
         surface: Preferred surface to execute on. Uses first available if None.
+        rt_filter: Filter roundtrips by executability: "all", "executable", "full".
 
     Returns:
         SmokeReport with results for each roundtrip.
     """
+    from spectral.explorer.validation import filter_roundtrips
+
     roundtrips = find_roundtrips(
         spec, bound=bound, max_roundtrips=max_roundtrips, init_only=init_only,
     )
+    roundtrips = filter_roundtrips(roundtrips, registry, mode=rt_filter)
 
     report = SmokeReport(total=len(roundtrips))
 

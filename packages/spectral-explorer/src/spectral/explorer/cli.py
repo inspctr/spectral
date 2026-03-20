@@ -166,7 +166,11 @@ def roundtrips(
 @click.option("--bound", "-k", default=6, help="Maximum roundtrip length.")
 @click.option("--max", "max_count", default=20, help="Maximum roundtrips to test.")
 @click.option("--init-only", is_flag=True, help="Only test roundtrips returning to init.")
+@click.option("--filter", "rt_filter", default="all",
+              type=click.Choice(["all", "executable", "full"]),
+              help="Filter roundtrips: all, executable (has stubs), full (all steps have stubs).")
 @click.option("--dry-run", is_flag=True, help="Show plan without executing.")
+@click.option("--no-validate", is_flag=True, help="Skip stub parameter validation.")
 def smoke(
     project: Path | None,
     spec_file: Path | None,
@@ -178,7 +182,9 @@ def smoke(
     bound: int,
     max_count: int,
     init_only: bool,
+    rt_filter: str,
     dry_run: bool,
+    no_validate: bool,
 ) -> None:
     """Run roundtrip smoke tests against stubs.
 
@@ -190,8 +196,17 @@ def smoke(
     \b
     With explicit spec + stubs:
         spectral-explore smoke --spec spec.fizz --stubs stubs.py
+
+    \b
+    Filter roundtrips by executability:
+        spectral-explore smoke project/ --filter full        # all steps have stubs
+        spectral-explore smoke project/ --filter executable  # at least one stub
     """
     from spectral.explorer.smoke import run_smoke_tests
+    from spectral.explorer.validation import (
+        filter_roundtrips,
+        validate_stubs_against_spec,
+    )
 
     spec, registry, project_config = _resolve_project_or_args(
         project, spec_file, stubs, namespace, context, kubeconfig, surface_filter,
@@ -211,11 +226,28 @@ def smoke(
 
     console.print(f"  {len(registered)} action binding(s) registered")
 
+    # Validate stubs against spec
+    if not no_validate and registered:
+        report = validate_stubs_against_spec(spec, registry)
+        for w in report.warnings:
+            console.print(f"  [yellow]warning:[/yellow] {w}")
+        if not report.ok:
+            for m in report.mismatches:
+                console.print(f"  [red]error:[/red] {m.error}")
+            console.print("\n[red]Stub validation failed. Use --no-validate to skip.[/red]")
+            raise SystemExit(1)
+
     # Find roundtrips
     rts = find_roundtrips(spec, bound=bound, max_roundtrips=max_count, init_only=init_only)
 
     if not rts:
         console.print("[yellow]No roundtrips found within bound.[/yellow]")
+        raise SystemExit(0)
+
+    # Filter roundtrips
+    rts = filter_roundtrips(rts, registry, mode=rt_filter)
+    if not rts:
+        console.print(f"[yellow]No roundtrips match filter '{rt_filter}'.[/yellow]")
         raise SystemExit(0)
 
     # Show plan
@@ -229,15 +261,16 @@ def smoke(
     # Execute
     console.print("[bold]Running...[/bold]\n")
 
-    report = run_smoke_tests(
+    smoke_report = run_smoke_tests(
         spec, registry,
         bound=bound,
         max_roundtrips=max_count,
         init_only=init_only,
+        rt_filter=rt_filter,
     )
 
-    _print_smoke_report(report)
-    raise SystemExit(0 if report.all_passed else 1)
+    _print_smoke_report(smoke_report)
+    raise SystemExit(0 if smoke_report.all_passed else 1)
 
 
 @main.command()
