@@ -7,10 +7,11 @@
 ## Overall Progress
 
 Phases 1–3 are complete. The checker uses concrete BFS simulation (not Z3),
-the driver provides kubectl instrumentation with snapshot diffing, and the
-explorer integrates Hypothesis RuleBasedStateMachine with roundtrip-based
-smoke testing. Projects are configured via `spectral.toml` with per-surface
-stubs and config. 170 tests passing.
+the driver provides `oc`/`kubectl` instrumentation with snapshot diffing and
+command logging, and the explorer integrates Hypothesis RuleBasedStateMachine
+with roundtrip-based smoke testing. Projects are configured via `spectral.toml`
+with per-surface stubs, config params, and optional login credentials.
+187 tests passing.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
@@ -58,12 +59,12 @@ possible.
 
 ### spectral-driver (Instrumentation)
 
-**Status: Complete — kubectl driver with snapshots and stubs**
+**Status: Complete — oc/kubectl driver with command logging, snapshots, and stubs**
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `base.py` | Done | `Driver` protocol, `DriverRegistry`, `BoundAction`, `ObservedState`, `KubeConfig` with `from_surface_params()` factory |
-| `kubectl.py` | Done | Async kubectl wrapper: apply, delete, patch, observe, wait_for |
+| `base.py` | Done | `Driver` protocol, `DriverRegistry`, `BoundAction`, `ObservedState`, `KubeConfig` with `from_surface_params()` factory, login credentials |
+| `kubectl.py` | Done | Async oc/kubectl wrapper: configurable binary, `oc login` (user/password or token), `CommandRecord` logging, apply, delete, patch, label, observe, wait_for |
 | `decorators.py` | Done | `@action_impl(action_name, surface)` decorator for stub registration |
 | `loader.py` | Done | `load_stubs_module(path)`, `register_stubs(module, registry)` |
 | `snapshots.py` | Done | `SnapshotStore` with K8s-aware diffing (auto-ignores uid, resourceVersion, etc.) |
@@ -79,7 +80,8 @@ possible.
 | `model.py` | Done | Model state tracker: initialize, apply_action, check_invariants, is_action_enabled |
 | `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
-| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Supports `--surface` filter and `--dry-run` |
+| `validation.py` | Done | Stub parameter validation against spec, roundtrip classification (full/partial/model_only), roundtrip filtering by executability |
+| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands` |
 
 ### spectral-modeler (Doc → Model)
 
@@ -99,9 +101,16 @@ spec = "gitops_operator.fizz"
 description = "OpenShift GitOps Operator tests"
 
 [surfaces.cli]
-stubs = "cli_stubs.py"
+stubs = "stubs.py"
+binary = "oc"
 namespace = "openshift-gitops"
 timeout = 120
+
+# Login credentials:
+# login_server = "https://api.cluster.example.com:6443"
+# login_user = "kubeadmin"
+# login_password = "secret"
+# Or: login_token = "sha256~..."
 
 [surfaces.ui]
 stubs = "ui_stubs.py"
@@ -116,11 +125,13 @@ via `driver.config.params["key"]`.
 
 **CLI usage:**
 ```bash
-spectral-explore smoke tests/gitops-operator/              # all surfaces
-spectral-explore smoke tests/gitops-operator/ --surface cli # one surface
-spectral-explore smoke tests/gitops-operator/ --dry-run     # show plan
-spectral-explore explore tests/gitops-operator/             # Hypothesis
-spectral-explore roundtrips tests/gitops-operator/          # list cycles
+spectral-explore smoke examples/gitops-operator/              # all surfaces
+spectral-explore smoke examples/gitops-operator/ --surface cli # one surface
+spectral-explore smoke examples/gitops-operator/ --dry-run     # show plan
+spectral-explore smoke examples/gitops-operator/ --show-commands  # print oc commands
+spectral-explore smoke examples/gitops-operator/ --filter full # only fully-stubbed roundtrips
+spectral-explore explore examples/gitops-operator/             # Hypothesis
+spectral-explore roundtrips examples/gitops-operator/          # list cycles
 
 # Or without project config:
 spectral-explore smoke --spec spec.fizz --stubs stubs.py
@@ -130,7 +141,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 ## Test Suite
 
-170 tests, all passing.
+187 tests, all passing.
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
@@ -141,13 +152,14 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 | `tests/unit/test_checker/test_simulator.py` | 18 | Simulator: counter, k8s_operator, gitops_operator, violations, reachability, deadlock |
 | `tests/unit/test_driver/test_base.py` | 10 | Registry, bound actions, config |
 | `tests/unit/test_driver/test_decorators.py` | 4 | `@action_impl` decorator metadata |
-| `tests/unit/test_driver/test_kubectl.py` | 20 | Kubectl driver (mocked subprocess) |
+| `tests/unit/test_driver/test_kubectl.py` | 22 | Kubectl driver: command building, binary config, login, mocked subprocess |
 | `tests/unit/test_driver/test_loader.py` | 6 | Stubs loading from temp files |
 | `tests/unit/test_driver/test_snapshots.py` | 12 | Snapshot capture, compare, K8s field ignoring |
 | `tests/unit/test_explorer/test_strategies.py` | 6 | Static/dynamic domain splitting |
 | `tests/unit/test_explorer/test_model.py` | 7 | Model init, apply, guard, invariants |
 | `tests/unit/test_explorer/test_builder.py` | 4 | Hypothesis state machine runs, violation detection |
 | `tests/unit/test_explorer/test_roundtrips.py` | 9 | Roundtrip extraction from counter and gitops specs |
+| `tests/unit/test_explorer/test_validation.py` | 15 | Stub validation, roundtrip classification, filtering |
 
 ---
 
@@ -164,7 +176,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 | Directory | Description |
 |-----------|-------------|
-| `examples/gitops-operator/` | `spectral.toml` + CLI stubs (13 `@action_impl` functions) for OpenShift GitOps |
+| `examples/gitops-operator/` | `spectral.toml` + 20 CLI stubs (`@action_impl` with `oc` commands), enhanced model (33 actions, 15 invariants) |
 
 ---
 
@@ -196,16 +208,16 @@ spectral/
 │   ├── spectral-core/          # Shared types + project config — complete
 │   ├── spectral-checker/       # Concrete BFS simulation — complete
 │   ├── spectral-modeler/       # Doc → model — scaffolded
-│   ├── spectral-driver/        # Kubectl instrumentation — complete
+│   ├── spectral-driver/        # oc/kubectl instrumentation — complete
 │   └── spectral-explorer/      # Hypothesis state machine — complete
 ├── tests/
 │   ├── unit/test_core/         # 13 tests
 │   ├── unit/test_checker/      # 79 tests
-│   ├── unit/test_driver/       # 52 tests
-│   ├── unit/test_explorer/     # 26 tests
+│   ├── unit/test_driver/       # 54 tests
+│   ├── unit/test_explorer/     # 41 tests
 │   ├── integration/            # Empty
 │   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator
-└── examples/gitops-operator/   # spectral.toml + stubs for live testing
+└── examples/gitops-operator/   # spectral.toml + oc CLI stubs for live testing
 ```
 
 ---
@@ -219,6 +231,9 @@ spectral/
 - **Guards as `assume()`**: Hypothesis skips invalid action combinations rather than crashing.
 - **Project config (`spectral.toml`)**: Surface-agnostic project setup. Each surface has its own stubs and config params. No platform-specific coupling in the framework.
 - **Model-only actions**: Actions without stubs continue in smoke tests — model state is updated, real execution is skipped. Represents things the real system does automatically (e.g., operator reconciliation).
+- **Configurable CLI binary**: `KubeConfig.binary` defaults to `oc`, supports `kubectl` or any compatible binary. Login credentials (user/password or token) configurable in spectral.toml.
+- **Command logging**: `CommandRecord` captures all CLI commands executed during a run. `--show-commands` flag prints them for debugging and auditability.
+- **Stub validation**: At load time, stub parameter names are checked against spec's `any` variable names. `--filter` controls which roundtrips run based on stub coverage.
 
 ---
 
