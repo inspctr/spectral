@@ -1,6 +1,7 @@
 """Spectral core types — shared dataclasses and protocols for all Spectral packages."""
 
 from spectral.core.config import CheckerConfig
+from spectral.core.project import ProjectConfig, SurfaceConfig
 from spectral.core.results import (
     ActionResult,
     CounterexampleTrace,
@@ -33,9 +34,11 @@ __all__ = [
     "InvariantDef",
     "NondetChoice",
     "Parameter",
+    "ProjectConfig",
     "ReproStep",
     "RoleDef",
     "Surface",
+    "SurfaceConfig",
     "TraceStep",
     "VerificationResult",
 ]

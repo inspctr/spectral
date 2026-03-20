@@ -30,6 +30,15 @@ class DriverConfig:
     """Base configuration for all drivers."""
 
     timeout: int = 60
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_surface_params(cls, params: dict[str, Any]) -> "DriverConfig":
+        """Create a DriverConfig from surface params (spectral.toml)."""
+        return cls(
+            timeout=params.get("timeout", 60),
+            params=params,
+        )
 
 
 @dataclass
@@ -39,6 +48,17 @@ class KubeConfig(DriverConfig):
     namespace: str | None = None
     context: str | None = None
     kubeconfig: str | None = None
+
+    @classmethod
+    def from_surface_params(cls, params: dict[str, Any]) -> "KubeConfig":
+        """Create a KubeConfig from surface params (spectral.toml)."""
+        return cls(
+            namespace=params.get("namespace"),
+            context=params.get("context"),
+            kubeconfig=params.get("kubeconfig"),
+            timeout=params.get("timeout", 60),
+            params=params,
+        )
 
 
 class Driver(Protocol):

@@ -1,0 +1,20 @@
+[project]
+spec = "../../tests/fixtures/sample_specs/gitops_operator.fizz"
+description = "OpenShift GitOps Operator — cross-surface parity tests"
+
+[surfaces.cli]
+stubs = "stubs.py"
+namespace = "openshift-gitops"
+timeout = 120
+
+# Uncomment when API stubs are implemented:
+# [surfaces.api]
+# stubs = "api_stubs.py"
+# server = "https://api.cluster.example.com:6443"
+# timeout = 60
+
+# Uncomment when UI stubs are implemented:
+# [surfaces.ui]
+# stubs = "ui_stubs.py"
+# url = "https://console.cluster.example.com"
+# browser = "chromium"

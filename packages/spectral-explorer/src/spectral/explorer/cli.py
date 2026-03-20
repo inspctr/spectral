@@ -1,18 +1,21 @@
 """CLI entry point for spectral-explorer.
 
-Usage:
-    spectral-explore smoke spec.fizz --stubs stubs.py           # Run roundtrip smoke tests
-    spectral-explore explore spec.fizz --stubs stubs.py         # Full Hypothesis exploration
-    spectral-explore roundtrips spec.fizz                       # List roundtrips (no execution)
-    spectral-explore live spec.fizz --stubs stubs.py            # Run against a live cluster
-    spectral-explore explore spec.fizz                          # Model-only (no stubs needed)
+Usage with project config (spectral.toml):
+    spectral-explore smoke tests/gitops-operator/
+    spectral-explore smoke tests/gitops-operator/ --surface cli
+    spectral-explore explore tests/gitops-operator/
+    spectral-explore roundtrips tests/gitops-operator/
+
+Usage with explicit spec + stubs (no project config):
+    spectral-explore smoke --spec spec.fizz --stubs stubs.py
+    spectral-explore explore --spec spec.fizz
+    spectral-explore roundtrips --spec spec.fizz
 """
 
 from __future__ import annotations
 
-import asyncio
-import subprocess
 from pathlib import Path
+from typing import Any
 
 import click
 from rich.console import Console
@@ -20,36 +23,87 @@ from rich.table import Table
 
 from spectral.checker.parser import FizzParser
 from spectral.checker.roundtrips import find_roundtrips
-from spectral.core.types import Surface
+from spectral.core.project import ProjectConfig
+from spectral.core.types import FizzSpec, Surface
 from spectral.driver.base import DriverRegistry, KubeConfig
 from spectral.driver.kubectl import KubectlDriver
 from spectral.driver.loader import load_stubs_module, register_stubs
 
 console = Console()
 
+# Map surface names from TOML to Surface enum values
+_SURFACE_MAP: dict[str, Surface] = {
+    "cli": Surface.CLI,
+    "api": Surface.API,
+    "ui": Surface.WEB_UI,
+    "web_ui": Surface.WEB_UI,
+}
 
-def _setup_registry(
-    stubs: Path,
+# Map surface enum to driver factory
+_DRIVER_FACTORIES: dict[Surface, Any] = {
+    Surface.CLI: lambda params: KubectlDriver(KubeConfig.from_surface_params(params)),
+}
+
+
+def _load_from_project(
+    project_path: str | Path,
+    surface_filter: str | None = None,
+) -> tuple[FizzSpec, DriverRegistry, ProjectConfig]:
+    """Load spec, stubs, and drivers from a spectral.toml project."""
+    config = ProjectConfig.load(project_path)
+    parser = FizzParser()
+    spec = parser.parse_file(str(config.spec_path))
+
+    registry = DriverRegistry()
+
+    for surface_name, surface_config in config.surfaces.items():
+        surface_enum = _SURFACE_MAP.get(surface_name)
+        if surface_enum is None:
+            console.print(f"[yellow]Unknown surface '{surface_name}', skipping.[/yellow]")
+            continue
+
+        if surface_filter and surface_name != surface_filter:
+            continue
+
+        # Load stubs
+        stubs_path = config.surface_stubs_path(surface_name)
+        if not stubs_path.exists():
+            console.print(f"[yellow]Stubs file not found: {stubs_path}, skipping.[/yellow]")
+            continue
+
+        module = load_stubs_module(stubs_path)
+        register_stubs(module, registry)
+
+        # Create driver from surface params
+        factory = _DRIVER_FACTORIES.get(surface_enum)
+        if factory:
+            driver = factory(surface_config.params)
+            registry.register_driver(surface_enum, driver)
+
+    return spec, registry, config
+
+
+def _load_from_args(
+    spec_file: Path,
+    stubs: Path | None,
     namespace: str | None,
     context: str | None,
     kubeconfig: str | None,
-    timeout: int = 60,
-) -> DriverRegistry:
-    """Create a DriverRegistry with stubs loaded and kubectl driver configured."""
+) -> tuple[FizzSpec, DriverRegistry]:
+    """Load spec and stubs from explicit CLI arguments (no project config)."""
+    parser = FizzParser()
+    spec = parser.parse_file(str(spec_file))
+
     registry = DriverRegistry()
-    module = load_stubs_module(stubs)
-    registered = register_stubs(module, registry)
+    if stubs:
+        module = load_stubs_module(stubs)
+        register_stubs(module, registry)
 
-    kube_config = KubeConfig(
-        namespace=namespace,
-        context=context,
-        kubeconfig=kubeconfig,
-        timeout=timeout,
-    )
-    kubectl_driver = KubectlDriver(kube_config)
-    registry.register_driver(Surface.CLI, kubectl_driver)
+        kube_config = KubeConfig(namespace=namespace, context=context, kubeconfig=kubeconfig)
+        kubectl_driver = KubectlDriver(kube_config)
+        registry.register_driver(Surface.CLI, kubectl_driver)
 
-    return registry
+    return spec, registry
 
 
 @click.group()
@@ -58,14 +112,21 @@ def main() -> None:
 
 
 @main.command()
-@click.argument("spec_file", type=click.Path(exists=True, path_type=Path))
+@click.argument("project", type=click.Path(exists=True, path_type=Path), required=False)
+@click.option("--spec", "spec_file", type=click.Path(exists=True, path_type=Path), default=None,
+              help="Path to .fizz spec (alternative to project dir).")
 @click.option("--bound", "-k", default=6, help="Maximum roundtrip length.")
 @click.option("--max", "max_count", default=20, help="Maximum roundtrips to show.")
 @click.option("--init-only", is_flag=True, help="Only show roundtrips returning to init.")
-def roundtrips(spec_file: Path, bound: int, max_count: int, init_only: bool) -> None:
+def roundtrips(
+    project: Path | None,
+    spec_file: Path | None,
+    bound: int,
+    max_count: int,
+    init_only: bool,
+) -> None:
     """List roundtrip action sequences found in the spec (no execution)."""
-    parser = FizzParser()
-    spec = parser.parse_file(str(spec_file))
+    spec = _resolve_spec(project, spec_file)
 
     rts = find_roundtrips(spec, bound=bound, max_roundtrips=max_count, init_only=init_only)
 
@@ -73,7 +134,7 @@ def roundtrips(spec_file: Path, bound: int, max_count: int, init_only: bool) -> 
         console.print("[yellow]No roundtrips found within bound.[/yellow]")
         raise SystemExit(0)
 
-    table = Table(title=f"Roundtrips in {spec_file.name} (bound={bound})")
+    table = Table(title=f"Roundtrips (bound={bound})")
     table.add_column("#", style="dim", width=4)
     table.add_column("Sequence", style="cyan")
     table.add_column("Length", justify="right")
@@ -92,147 +153,80 @@ def roundtrips(spec_file: Path, bound: int, max_count: int, init_only: bool) -> 
 
 
 @main.command()
-@click.argument("spec_file", type=click.Path(exists=True, path_type=Path))
-@click.option("--stubs", type=click.Path(exists=True, path_type=Path), required=True,
-              help="Instrumentation stubs file.")
-@click.option("--namespace", "-n", default=None, help="Kubernetes namespace.")
-@click.option("--context", default=None, help="Kubernetes context.")
-@click.option("--kubeconfig", default=None, help="Path to kubeconfig file.")
+@click.argument("project", type=click.Path(exists=True, path_type=Path), required=False)
+@click.option("--spec", "spec_file", type=click.Path(exists=True, path_type=Path), default=None,
+              help="Path to .fizz spec (alternative to project dir).")
+@click.option("--stubs", type=click.Path(exists=True, path_type=Path), default=None,
+              help="Stubs file (alternative to project dir).")
+@click.option("--surface", "surface_filter", default=None,
+              help="Run only this surface (e.g. cli, ui, api).")
+@click.option("--namespace", "-n", default=None, help="Kubernetes namespace (with --spec).")
+@click.option("--context", default=None, help="Kubernetes context (with --spec).")
+@click.option("--kubeconfig", default=None, help="Path to kubeconfig file (with --spec).")
 @click.option("--bound", "-k", default=6, help="Maximum roundtrip length.")
 @click.option("--max", "max_count", default=20, help="Maximum roundtrips to test.")
 @click.option("--init-only", is_flag=True, help="Only test roundtrips returning to init.")
+@click.option("--dry-run", is_flag=True, help="Show plan without executing.")
 def smoke(
-    spec_file: Path,
-    stubs: Path,
+    project: Path | None,
+    spec_file: Path | None,
+    stubs: Path | None,
+    surface_filter: str | None,
     namespace: str | None,
     context: str | None,
     kubeconfig: str | None,
-    bound: int,
-    max_count: int,
-    init_only: bool,
-) -> None:
-    """Run roundtrip smoke tests to verify stubs are executable."""
-    from spectral.explorer.smoke import run_smoke_tests
-
-    parser = FizzParser()
-    spec = parser.parse_file(str(spec_file))
-
-    registry = _setup_registry(stubs, namespace, context, kubeconfig)
-
-    console.print(f"Running smoke tests: {spec_file.name} + {stubs.name}")
-
-    report = run_smoke_tests(
-        spec, registry,
-        bound=bound,
-        max_roundtrips=max_count,
-        init_only=init_only,
-    )
-
-    _print_smoke_report(report)
-    raise SystemExit(0 if report.all_passed else 1)
-
-
-@main.command()
-@click.argument("spec_file", type=click.Path(exists=True, path_type=Path))
-@click.option("--stubs", type=click.Path(exists=True, path_type=Path), required=True,
-              help="Instrumentation stubs file.")
-@click.option("--namespace", "-n", default="openshift-gitops",
-              help="Kubernetes namespace (default: openshift-gitops).")
-@click.option("--context", default=None, help="Kubernetes context.")
-@click.option("--kubeconfig", default=None, help="Path to kubeconfig file.")
-@click.option("--server", default=None, help="OpenShift API server URL (runs oc login).")
-@click.option("--token", default=None, help="OpenShift login token (used with --server).")
-@click.option("--timeout", default=120, help="Per-action timeout in seconds.")
-@click.option("--bound", "-k", default=4, help="Maximum roundtrip length.")
-@click.option("--max", "max_count", default=20, help="Maximum roundtrips to test.")
-@click.option("--init-only", is_flag=True, help="Only test roundtrips returning to init.")
-@click.option("--dry-run", is_flag=True, help="Show what would run without executing.")
-def live(
-    spec_file: Path,
-    stubs: Path,
-    namespace: str | None,
-    context: str | None,
-    kubeconfig: str | None,
-    server: str | None,
-    token: str | None,
-    timeout: int,
     bound: int,
     max_count: int,
     init_only: bool,
     dry_run: bool,
 ) -> None:
-    """Run roundtrip tests against a live OpenShift/Kubernetes cluster.
-
-    Assumes the GitOps operator is already installed on the cluster.
-    Actions without stubs (e.g. OperatorReconcile, SyncCompletes) are
-    tracked in the model only — the real cluster handles them automatically.
+    """Run roundtrip smoke tests against stubs.
 
     \b
-    Examples:
-      # Using current kubeconfig/oc login session:
-      spectral-explore live spec.fizz --stubs stubs.py
+    From a project directory (reads spectral.toml):
+        spectral-explore smoke tests/gitops-operator/
+        spectral-explore smoke tests/gitops-operator/ --surface cli
 
-      # With explicit OpenShift login:
-      spectral-explore live spec.fizz --stubs stubs.py \\
-          --server https://api.cluster.example.com:6443 \\
-          --token sha256~...
-
-      # With a specific kubeconfig and namespace:
-      spectral-explore live spec.fizz --stubs stubs.py \\
-          --kubeconfig ~/.kube/my-cluster --namespace my-gitops-ns
+    \b
+    With explicit spec + stubs:
+        spectral-explore smoke --spec spec.fizz --stubs stubs.py
     """
     from spectral.explorer.smoke import run_smoke_tests
 
-    parser = FizzParser()
-    spec = parser.parse_file(str(spec_file))
+    spec, registry, project_config = _resolve_project_or_args(
+        project, spec_file, stubs, namespace, context, kubeconfig, surface_filter,
+    )
 
-    # --- OpenShift login (if --server/--token provided) ---
-    if server:
-        _oc_login(server, token)
+    # Show config summary
+    registered = registry.all_bindings()
+    if project_config:
+        console.print(f"\n[bold]Smoke Test[/bold]: {project_config.spec}")
+        for sname in project_config.surface_names():
+            if surface_filter and sname != surface_filter:
+                continue
+            sc = project_config.surfaces[sname]
+            console.print(f"  [{sname}] {sc.stubs} ({sc.params})")
+    else:
+        console.print(f"\n[bold]Smoke Test[/bold]")
 
-    # --- Set up driver registry ---
-    registry = _setup_registry(stubs, namespace, context, kubeconfig, timeout=timeout)
-    registered = [
-        (name, surf) for name, surf in registry.all_bindings()
-    ]
+    console.print(f"  {len(registered)} action binding(s) registered")
 
-    console.print(f"\n[bold]Spectral Live Test[/bold]: {spec_file.name}")
-    console.print(f"  Stubs: {stubs.name} ({len(registered)} actions)")
-    console.print(f"  Namespace: {namespace or '(default)'}")
-    console.print(f"  Timeout: {timeout}s per action")
-    console.print()
-
-    # --- Pre-flight checks ---
-    if not dry_run:
-        _preflight_checks(registry, namespace)
-
-    # --- Find roundtrips ---
+    # Find roundtrips
     rts = find_roundtrips(spec, bound=bound, max_roundtrips=max_count, init_only=init_only)
 
     if not rts:
         console.print("[yellow]No roundtrips found within bound.[/yellow]")
         raise SystemExit(0)
 
-    # Show what we'll run
+    # Show plan
     stub_actions = {name for name, _ in registered}
-    for i, rt in enumerate(rts, 1):
-        steps_desc = []
-        for name in rt.action_names:
-            if name in stub_actions:
-                steps_desc.append(f"[cyan]{name}[/cyan]")
-            else:
-                steps_desc.append(f"[dim]{name}[/dim]")
-        console.print(f"  {i}. {' → '.join(steps_desc)}")
-
-    console.print(
-        f"\n  [dim]cyan = executed via stub, dim = model-only[/dim]\n"
-    )
+    _print_roundtrip_plan(rts, stub_actions)
 
     if dry_run:
         console.print("[yellow]Dry run — not executing.[/yellow]")
         raise SystemExit(0)
 
-    # --- Execute ---
+    # Execute
     console.print("[bold]Running...[/bold]\n")
 
     report = run_smoke_tests(
@@ -243,71 +237,68 @@ def live(
     )
 
     _print_smoke_report(report)
-
-    if report.all_passed:
-        console.print("\n[bold green]All live tests passed.[/bold green]")
-    else:
-        console.print("\n[bold red]Some live tests failed.[/bold red]")
-
     raise SystemExit(0 if report.all_passed else 1)
 
 
 @main.command()
-@click.argument("spec_file", type=click.Path(exists=True, path_type=Path))
+@click.argument("project", type=click.Path(exists=True, path_type=Path), required=False)
+@click.option("--spec", "spec_file", type=click.Path(exists=True, path_type=Path), default=None,
+              help="Path to .fizz spec (alternative to project dir).")
 @click.option("--stubs", type=click.Path(exists=True, path_type=Path), default=None,
-              help="Instrumentation stubs file (optional — model-only if omitted).")
-@click.option("--namespace", "-n", default=None, help="Kubernetes namespace.")
-@click.option("--context", default=None, help="Kubernetes context.")
-@click.option("--kubeconfig", default=None, help="Path to kubeconfig file.")
+              help="Stubs file (alternative to project dir).")
+@click.option("--surface", "surface_filter", default=None,
+              help="Run only this surface.")
+@click.option("--namespace", "-n", default=None, help="Kubernetes namespace (with --spec).")
+@click.option("--context", default=None, help="Kubernetes context (with --spec).")
+@click.option("--kubeconfig", default=None, help="Path to kubeconfig file (with --spec).")
 @click.option("--max-examples", default=50, help="Hypothesis max examples.")
 @click.option("--stateful-step-count", default=10, help="Max steps per test case.")
 def explore(
-    spec_file: Path,
+    project: Path | None,
+    spec_file: Path | None,
     stubs: Path | None,
+    surface_filter: str | None,
     namespace: str | None,
     context: str | None,
     kubeconfig: str | None,
     max_examples: int,
     stateful_step_count: int,
 ) -> None:
-    """Run full Hypothesis exploratory testing against a .fizz spec."""
+    """Run full Hypothesis exploratory testing against a .fizz spec.
+
+    \b
+    From a project directory:
+        spectral-explore explore tests/gitops-operator/
+        spectral-explore explore tests/gitops-operator/ --surface cli
+
+    \b
+    Model-only (no stubs, no cluster):
+        spectral-explore explore --spec spec.fizz
+    """
     from hypothesis import settings as h_settings
 
     from spectral.explorer.builder import build_state_machine
 
-    parser = FizzParser()
-    spec = parser.parse_file(str(spec_file))
+    spec, registry, project_config = _resolve_project_or_args(
+        project, spec_file, stubs, namespace, context, kubeconfig, surface_filter,
+    )
 
-    # Set up registry
-    registry = DriverRegistry()
-    if stubs:
-        module = load_stubs_module(stubs)
-        registered = register_stubs(module, registry)
-        console.print(f"Loaded {len(registered)} stub(s) from {stubs.name}")
+    registered = registry.all_bindings()
+    if not registered:
+        console.print("[yellow]No stubs loaded — running model-only exploration.[/yellow]")
 
-        kube_config = KubeConfig(namespace=namespace, context=context, kubeconfig=kubeconfig)
-        kubectl_driver = KubectlDriver(kube_config)
-        registry.register_driver(Surface.CLI, kubectl_driver)
-    else:
-        console.print("[yellow]No stubs provided — running model-only exploration.[/yellow]")
+    console.print(f"Exploring (max_examples={max_examples}, steps={stateful_step_count})")
 
-    console.print(f"Exploring {spec_file.name} (max_examples={max_examples}, "
-                  f"steps={stateful_step_count})")
-
-    # Build the state machine
     machine_cls = build_state_machine(spec, registry)
 
-    # Configure and run Hypothesis
     test_settings = h_settings(
         max_examples=max_examples,
         stateful_step_count=stateful_step_count,
-        deadline=None,  # No per-example deadline for live system testing
+        deadline=None,
     )
 
-    # Hypothesis runs the state machine via its TestCase integration
     try:
         machine_cls.TestCase.settings = test_settings
-        # Run via unittest
         import unittest
 
         suite = unittest.TestLoader().loadTestsFromTestCase(machine_cls.TestCase)
@@ -321,6 +312,8 @@ def explore(
             console.print("\n[bold red]Exploration found failures.[/bold red]")
             raise SystemExit(1)
 
+    except SystemExit:
+        raise
     except Exception as e:
         console.print(f"\n[bold red]Exploration error: {e}[/bold red]")
         raise SystemExit(1)
@@ -329,72 +322,57 @@ def explore(
 # --- Helpers ---
 
 
-def _oc_login(server: str, token: str | None) -> None:
-    """Log in to an OpenShift cluster via `oc login`."""
-    cmd = ["oc", "login", server]
-    if token:
-        cmd += ["--token", token]
-    cmd += ["--insecure-skip-tls-verify=true"]
-
-    console.print(f"Logging in to {server}...")
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if result.returncode != 0:
-            console.print(f"[red]oc login failed:[/red] {result.stderr.strip()}")
-            raise SystemExit(1)
-        console.print("[green]Login successful.[/green]")
-    except FileNotFoundError:
-        console.print("[red]'oc' command not found. Install the OpenShift CLI or use "
-                      "--kubeconfig/--context instead.[/red]")
-        raise SystemExit(1)
+def _resolve_spec(project: Path | None, spec_file: Path | None) -> FizzSpec:
+    """Resolve a FizzSpec from either a project dir or explicit --spec."""
+    parser = FizzParser()
+    if project:
+        config = ProjectConfig.load(project)
+        return parser.parse_file(str(config.spec_path))
+    elif spec_file:
+        return parser.parse_file(str(spec_file))
+    else:
+        raise click.UsageError("Provide a project directory or --spec path.")
 
 
-def _preflight_checks(registry: DriverRegistry, namespace: str | None) -> None:
-    """Verify cluster connectivity and GitOps operator presence."""
-    driver: KubectlDriver = registry._drivers[Surface.CLI]  # type: ignore[assignment]
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    try:
-        # 1. Can we reach the cluster?
-        console.print("Pre-flight: checking cluster connectivity...", end=" ")
-        result = loop.run_until_complete(driver.kubectl("cluster-info"))
-        if not result.success:
-            console.print("[red]FAIL[/red]")
-            console.print(f"  Cannot reach cluster: {result.error}")
-            console.print("  Make sure you are logged in (oc login) or have a valid kubeconfig.")
-            raise SystemExit(1)
-        console.print("[green]OK[/green]")
-
-        # 2. Is the GitOps operator CRD present?
-        console.print("Pre-flight: checking GitOps operator CRD...", end=" ")
-        result = loop.run_until_complete(
-            driver.kubectl("get", "crd", "argocds.argoproj.io", "-o", "name")
-        )
-        if not result.success:
-            console.print("[red]FAIL[/red]")
-            console.print("  ArgoCD CRD not found. Is the GitOps operator installed?")
-            raise SystemExit(1)
-        console.print("[green]OK[/green]")
-
-        # 3. Does the target namespace exist?
-        ns = namespace or "openshift-gitops"
-        console.print(f"Pre-flight: checking namespace '{ns}'...", end=" ")
-        result = loop.run_until_complete(
-            driver.kubectl("get", "namespace", ns, "-o", "name")
-        )
-        if not result.success:
-            console.print("[red]FAIL[/red]")
-            console.print(f"  Namespace '{ns}' not found.")
-            raise SystemExit(1)
-        console.print("[green]OK[/green]")
-
-        console.print()
-    finally:
-        loop.close()
+def _resolve_project_or_args(
+    project: Path | None,
+    spec_file: Path | None,
+    stubs: Path | None,
+    namespace: str | None,
+    context: str | None,
+    kubeconfig: str | None,
+    surface_filter: str | None,
+) -> tuple[FizzSpec, DriverRegistry, ProjectConfig | None]:
+    """Resolve spec + registry from either project config or explicit args."""
+    if project:
+        spec, registry, config = _load_from_project(project, surface_filter)
+        return spec, registry, config
+    elif spec_file:
+        spec, registry = _load_from_args(spec_file, stubs, namespace, context, kubeconfig)
+        return spec, registry, None
+    else:
+        raise click.UsageError("Provide a project directory or --spec path.")
 
 
-def _print_smoke_report(report: "spectral.explorer.smoke.SmokeReport") -> None:  # type: ignore[name-defined]  # noqa: F821
+def _print_roundtrip_plan(
+    rts: list[Any],
+    stub_actions: set[str],
+) -> None:
+    """Show roundtrips with stub/model-only distinction."""
+    console.print()
+    for i, rt in enumerate(rts, 1):
+        steps_desc = []
+        for name in rt.action_names:
+            if name in stub_actions:
+                steps_desc.append(f"[cyan]{name}[/cyan]")
+            else:
+                steps_desc.append(f"[dim]{name}[/dim]")
+        console.print(f"  {i}. {' → '.join(steps_desc)}")
+
+    console.print(f"\n  [dim]cyan = executed via stub, dim = model-only[/dim]\n")
+
+
+def _print_smoke_report(report: Any) -> None:
     """Print a formatted smoke test report."""
     for r in report.results:
         if r.steps:
