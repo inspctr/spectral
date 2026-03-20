@@ -4,8 +4,18 @@ description = "OpenShift GitOps Operator — cross-surface parity tests"
 
 [surfaces.cli]
 stubs = "stubs.py"
+binary = "oc"
 namespace = "openshift-gitops"
 timeout = 120
+
+# Login credentials (uncomment and fill in for your cluster):
+# login_server = "https://api.osd-414-0.kor2.p1.openshiftapps.com:6443"
+# login_user = "kubeadmin"
+# login_password = "//aN8mmMsU2yTvWZ"
+#
+# Or use token-based login:
+# login_server = "https://api.cluster.example.com:6443"
+# login_token = "sha256~..."
 
 # Uncomment when API stubs are implemented:
 # [surfaces.api]

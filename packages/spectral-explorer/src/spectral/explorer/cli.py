@@ -171,6 +171,7 @@ def roundtrips(
               help="Filter roundtrips: all, executable (has stubs), full (all steps have stubs).")
 @click.option("--dry-run", is_flag=True, help="Show plan without executing.")
 @click.option("--no-validate", is_flag=True, help="Skip stub parameter validation.")
+@click.option("--show-commands", is_flag=True, help="Print all CLI commands after the run.")
 def smoke(
     project: Path | None,
     spec_file: Path | None,
@@ -185,6 +186,7 @@ def smoke(
     rt_filter: str,
     dry_run: bool,
     no_validate: bool,
+    show_commands: bool,
 ) -> None:
     """Run roundtrip smoke tests against stubs.
 
@@ -270,6 +272,10 @@ def smoke(
     )
 
     _print_smoke_report(smoke_report)
+
+    if show_commands:
+        _print_command_log(registry)
+
     raise SystemExit(0 if smoke_report.all_passed else 1)
 
 
@@ -434,3 +440,28 @@ def _print_smoke_report(report: Any) -> None:
 
     console.print(f"\n{report.passed} passed, {report.failed} failed, {report.skipped} skipped "
                   f"(of {report.total} roundtrips)")
+
+
+def _print_command_log(registry: DriverRegistry) -> None:
+    """Print all CLI commands executed by drivers in the registry."""
+    console.print("\n[bold]Commands executed:[/bold]\n")
+
+    for surface, driver in registry._drivers.items():
+        if not hasattr(driver, "command_log"):
+            continue
+
+        log = driver.command_log
+        if not log:
+            console.print(f"  [{surface.value}] No commands executed.")
+            continue
+
+        for i, record in enumerate(log, 1):
+            status = "[green]OK[/green]" if record.success else f"[red]EXIT {record.returncode}[/red]"
+            duration = f"{record.duration_ms:.0f}ms"
+            console.print(f"  {i}. {status} [{duration}]")
+            console.print(f"     $ {record.command_str}")
+            if not record.success and record.stderr:
+                stderr_preview = record.stderr.strip()[:200]
+                console.print(f"     [red]{stderr_preview}[/red]")
+
+    console.print()

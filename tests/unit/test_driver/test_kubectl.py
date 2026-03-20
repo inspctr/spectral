@@ -21,22 +21,27 @@ class TestKubectlDriverCommand:
     def test_default_command(self) -> None:
         driver = KubectlDriver()
         cmd = driver._build_command("get", "pods")
+        assert cmd == ["oc", "get", "pods"]
+
+    def test_command_with_custom_binary(self) -> None:
+        driver = KubectlDriver(KubeConfig(binary="kubectl"))
+        cmd = driver._build_command("get", "pods")
         assert cmd == ["kubectl", "get", "pods"]
 
     def test_command_with_namespace(self) -> None:
         driver = KubectlDriver(KubeConfig(namespace="test-ns"))
         cmd = driver._build_command("get", "pods")
-        assert cmd == ["kubectl", "-n", "test-ns", "get", "pods"]
+        assert cmd == ["oc", "-n", "test-ns", "get", "pods"]
 
     def test_command_with_context(self) -> None:
         driver = KubectlDriver(KubeConfig(context="kind-test"))
         cmd = driver._build_command("get", "pods")
-        assert cmd == ["kubectl", "--context", "kind-test", "get", "pods"]
+        assert cmd == ["oc", "--context", "kind-test", "get", "pods"]
 
     def test_command_with_kubeconfig(self) -> None:
         driver = KubectlDriver(KubeConfig(kubeconfig="/tmp/kc"))
         cmd = driver._build_command("get", "pods")
-        assert cmd == ["kubectl", "--kubeconfig", "/tmp/kc", "get", "pods"]
+        assert cmd == ["oc", "--kubeconfig", "/tmp/kc", "get", "pods"]
 
     def test_command_all_options(self) -> None:
         driver = KubectlDriver(KubeConfig(
@@ -46,9 +51,15 @@ class TestKubectlDriverCommand:
         ))
         cmd = driver._build_command("get", "pods")
         assert cmd == [
-            "kubectl", "--kubeconfig", "/kc", "--context", "ctx", "-n", "ns",
+            "oc", "--kubeconfig", "/kc", "--context", "ctx", "-n", "ns",
             "get", "pods",
         ]
+
+    def test_login_skips_namespace(self) -> None:
+        driver = KubectlDriver(KubeConfig(namespace="ns"))
+        cmd = driver._build_command("login", "https://api.example.com:6443")
+        assert cmd == ["oc", "login", "https://api.example.com:6443"]
+        assert "-n" not in cmd
 
 
 class TestKubectlDriverKubectl:
@@ -118,7 +129,7 @@ class TestKubectlDriverKubectl:
         assert not result.success
         assert "timed out" in result.error
 
-    def test_kubectl_not_found(self) -> None:
+    def test_binary_not_found(self) -> None:
         driver = KubectlDriver()
 
         with patch("spectral.driver.kubectl.subprocess.run") as mock_run:

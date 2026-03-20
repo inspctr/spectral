@@ -45,17 +45,27 @@ class DriverConfig:
 class KubeConfig(DriverConfig):
     """Configuration for the Kubernetes CLI driver."""
 
+    binary: str = "oc"
     namespace: str | None = None
     context: str | None = None
     kubeconfig: str | None = None
+    login_server: str | None = None
+    login_user: str | None = None
+    login_password: str | None = None
+    login_token: str | None = None
 
     @classmethod
     def from_surface_params(cls, params: dict[str, Any]) -> "KubeConfig":
         """Create a KubeConfig from surface params (spectral.toml)."""
         return cls(
+            binary=params.get("binary", "oc"),
             namespace=params.get("namespace"),
             context=params.get("context"),
             kubeconfig=params.get("kubeconfig"),
+            login_server=params.get("login_server"),
+            login_user=params.get("login_user"),
+            login_password=params.get("login_password"),
+            login_token=params.get("login_token"),
             timeout=params.get("timeout", 60),
             params=params,
         )

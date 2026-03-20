@@ -1,15 +1,15 @@
 """Instrumentation stubs for the OpenShift GitOps Operator.
 
 These stubs implement the actions from gitops_operator.fizz as real
-kubectl commands. Each @action_impl maps a model action to a CLI surface
-implementation that executes against a live cluster.
+`oc` CLI commands. Each @action_impl maps a model action to a CLI
+surface implementation that executes against a live OpenShift cluster.
 
 Parameters come from the .fizz spec's `any` bindings via Hypothesis
 strategies (in explore mode) or from roundtrip traces (in smoke mode).
 
 Usage:
     spectral-explore smoke examples/gitops-operator/
-    spectral-explore explore examples/gitops-operator/
+    spectral-explore smoke examples/gitops-operator/ --show-commands
 """
 
 import json
@@ -30,34 +30,37 @@ async def create_argocd_cli(
     instance_name: str,
     ns: str,
 ) -> ActionResult:
-    """Create an ArgoCD instance via kubectl apply."""
+    """Create an ArgoCD instance via oc apply."""
     # Ensure namespace exists
-    ns_manifest = {
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": ns},
-    }
-    await driver.apply_manifest(ns_manifest)
+    await driver.run(
+        "create", "namespace", ns,
+        "--dry-run=client", "-o", "yaml",
+    )
+    await driver.run("apply", "-f", "-", stdin=(
+        f"apiVersion: v1\n"
+        f"kind: Namespace\n"
+        f"metadata:\n"
+        f"  name: {ns}\n"
+    ))
 
-    manifest = {
-        "apiVersion": "argoproj.io/v1beta1",
-        "kind": "ArgoCD",
-        "metadata": {
-            "name": instance_name,
-            "namespace": ns,
-        },
-        "spec": {
-            "server": {
-                "route": {"enabled": True},
-            },
-        },
-    }
-    result = await driver.apply_manifest(manifest)
+    # Apply ArgoCD CR
+    result = await driver.run("apply", "-f", "-", stdin=(
+        f"apiVersion: argoproj.io/v1beta1\n"
+        f"kind: ArgoCD\n"
+        f"metadata:\n"
+        f"  name: {instance_name}\n"
+        f"  namespace: {ns}\n"
+        f"spec:\n"
+        f"  server:\n"
+        f"    route:\n"
+        f"      enabled: true\n"
+    ))
+
     if result.success:
         await driver.wait_for(
             f"argocd/{instance_name}",
             condition="jsonpath=.status.phase=Available",
-            timeout=120,
+            timeout=driver.config.timeout,
         )
     return result
 
@@ -67,8 +70,8 @@ async def delete_argocd_cli(
     driver: KubectlDriver,
     instance_name: str,
 ) -> ActionResult:
-    """Delete an ArgoCD instance."""
-    return await driver.delete("argocd", instance_name)
+    """Delete an ArgoCD instance via oc delete."""
+    return await driver.run("delete", "argocd", instance_name, "--wait=false")
 
 
 @action_impl("ScaleArgoCD", Surface.CLI)
@@ -78,14 +81,17 @@ async def scale_argocd_cli(
     component: str,
     replicas: int,
 ) -> ActionResult:
-    """Scale server or repo-server replicas on an ArgoCD instance."""
+    """Scale server or repo-server replicas via oc patch."""
     path_map = {
         "server_replicas": "server",
         "repo_replicas": "repo",
     }
     component_key = path_map.get(component, component)
-    patch_data = {"spec": {component_key: {"replicas": replicas}}}
-    return await driver.patch("argocd", instance_name, patch_data)
+    patch = json.dumps({"spec": {component_key: {"replicas": replicas}}})
+    return await driver.run(
+        "patch", "argocd", instance_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("ConfigureHA", Surface.CLI)
@@ -94,9 +100,12 @@ async def configure_ha_cli(
     instance_name: str,
     enabled: bool,
 ) -> ActionResult:
-    """Enable or disable HA on an ArgoCD instance."""
-    patch_data = {"spec": {"ha": {"enabled": enabled}}}
-    return await driver.patch("argocd", instance_name, patch_data)
+    """Enable or disable HA via oc patch."""
+    patch = json.dumps({"spec": {"ha": {"enabled": enabled}}})
+    return await driver.run(
+        "patch", "argocd", instance_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("ConfigureSSO", Surface.CLI)
@@ -105,16 +114,24 @@ async def configure_sso_cli(
     instance_name: str,
     provider: str | None,
 ) -> ActionResult:
-    """Configure SSO provider."""
+    """Configure SSO provider via oc patch."""
     if provider is None:
-        patch_data = {"spec": {"sso": None}}
+        patch = json.dumps({"spec": {"sso": None}})
     elif provider == "dex":
-        patch_data = {"spec": {"sso": {"dex": {"openShiftOAuth": True}, "provider": "dex"}}}
+        patch = json.dumps({
+            "spec": {"sso": {"dex": {"openShiftOAuth": True}, "provider": "dex"}},
+        })
     elif provider == "keycloak":
-        patch_data = {"spec": {"sso": {"provider": "keycloak"}}}
+        patch = json.dumps({"spec": {"sso": {"provider": "keycloak"}}})
     else:
-        return ActionResult(success=False, surface=Surface.CLI, error=f"Unknown provider: {provider}")
-    return await driver.patch("argocd", instance_name, patch_data)
+        return ActionResult(
+            success=False, surface=Surface.CLI,
+            error=f"Unknown provider: {provider}",
+        )
+    return await driver.run(
+        "patch", "argocd", instance_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("ConfigureRBAC", Surface.CLI)
@@ -124,16 +141,14 @@ async def configure_rbac_cli(
     policy: str,
     default_role: str,
 ) -> ActionResult:
-    """Set RBAC policy on an ArgoCD instance."""
-    patch_data = {
-        "spec": {
-            "rbac": {
-                "policy": policy,
-                "defaultPolicy": default_role,
-            },
-        },
-    }
-    return await driver.patch("argocd", instance_name, patch_data)
+    """Set RBAC policy via oc patch."""
+    patch = json.dumps({
+        "spec": {"rbac": {"policy": policy, "defaultPolicy": default_role}},
+    })
+    return await driver.run(
+        "patch", "argocd", instance_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("ToggleNotifications", Surface.CLI)
@@ -142,9 +157,12 @@ async def toggle_notifications_cli(
     instance_name: str,
     enabled: bool,
 ) -> ActionResult:
-    """Enable or disable notifications."""
-    patch_data = {"spec": {"notifications": {"enabled": enabled}}}
-    return await driver.patch("argocd", instance_name, patch_data)
+    """Enable or disable notifications via oc patch."""
+    patch = json.dumps({"spec": {"notifications": {"enabled": enabled}}})
+    return await driver.run(
+        "patch", "argocd", instance_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("ToggleAdminUser", Surface.CLI)
@@ -153,9 +171,12 @@ async def toggle_admin_user_cli(
     instance_name: str,
     disabled: bool,
 ) -> ActionResult:
-    """Enable or disable the built-in admin user."""
-    patch_data = {"spec": {"disableAdmin": disabled}}
-    return await driver.patch("argocd", instance_name, patch_data)
+    """Enable or disable built-in admin user via oc patch."""
+    patch = json.dumps({"spec": {"disableAdmin": disabled}})
+    return await driver.run(
+        "patch", "argocd", instance_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 # =============================================================================
@@ -169,17 +190,17 @@ async def label_namespace_cli(
     ns_name: str,
     argocd_name: str,
 ) -> ActionResult:
-    """Label a namespace with argocd.argoproj.io/managed-by."""
-    ns_manifest = {
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": ns_name},
-    }
-    await driver.apply_manifest(ns_manifest)
-    return await driver.kubectl(
-        "label", "namespace", ns_name,
+    """Label a namespace with managed-by via oc label."""
+    # Ensure namespace exists
+    await driver.run("apply", "-f", "-", stdin=(
+        f"apiVersion: v1\n"
+        f"kind: Namespace\n"
+        f"metadata:\n"
+        f"  name: {ns_name}\n"
+    ))
+    return await driver.label(
+        "namespace", ns_name,
         f"argocd.argoproj.io/managed-by={argocd_name}",
-        "--overwrite",
     )
 
 
@@ -188,9 +209,9 @@ async def remove_namespace_label_cli(
     driver: KubectlDriver,
     ns_name: str,
 ) -> ActionResult:
-    """Remove the managed-by label from a namespace."""
-    return await driver.kubectl(
-        "label", "namespace", ns_name,
+    """Remove the managed-by label via oc label."""
+    return await driver.label(
+        "namespace", ns_name,
         "argocd.argoproj.io/managed-by-",
     )
 
@@ -206,23 +227,22 @@ async def create_app_project_cli(
     argocd_name: str,
     project_name: str,
 ) -> ActionResult:
-    """Create an AppProject in an ArgoCD instance."""
-    argocd_ns = driver.config.namespace or "openshift-gitops"
-
-    manifest = {
-        "apiVersion": "argoproj.io/v1alpha1",
-        "kind": "AppProject",
-        "metadata": {
-            "name": project_name,
-            "namespace": argocd_ns,
-        },
-        "spec": {
-            "sourceRepos": ["*"],
-            "destinations": [{"namespace": "*", "server": "*"}],
-            "description": "",
-        },
-    }
-    return await driver.apply_manifest(manifest)
+    """Create an AppProject via oc apply."""
+    ns = driver.config.namespace or "openshift-gitops"
+    return await driver.run("apply", "-f", "-", stdin=(
+        f"apiVersion: argoproj.io/v1alpha1\n"
+        f"kind: AppProject\n"
+        f"metadata:\n"
+        f"  name: {project_name}\n"
+        f"  namespace: {ns}\n"
+        f"spec:\n"
+        f"  sourceRepos:\n"
+        f"    - '*'\n"
+        f"  destinations:\n"
+        f"    - namespace: '*'\n"
+        f"      server: '*'\n"
+        f"  description: ''\n"
+    ))
 
 
 @action_impl("RestrictProjectSources", Surface.CLI)
@@ -231,10 +251,13 @@ async def restrict_project_sources_cli(
     key: tuple[str, str],
     repos: list[str],
 ) -> ActionResult:
-    """Restrict which Git repos an AppProject's applications may use."""
+    """Restrict AppProject source repos via oc patch."""
     _, project_name = key
-    patch_data = {"spec": {"sourceRepos": repos}}
-    return await driver.patch("appproject", project_name, patch_data)
+    patch = json.dumps({"spec": {"sourceRepos": repos}})
+    return await driver.run(
+        "patch", "appproject", project_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("RestrictProjectDestinations", Surface.CLI)
@@ -243,11 +266,14 @@ async def restrict_project_destinations_cli(
     key: tuple[str, str],
     destinations: list[str],
 ) -> ActionResult:
-    """Restrict which namespaces an AppProject's applications may deploy to."""
+    """Restrict AppProject destinations via oc patch."""
     _, project_name = key
     dest_objects = [{"namespace": ns, "server": "*"} for ns in destinations]
-    patch_data = {"spec": {"destinations": dest_objects}}
-    return await driver.patch("appproject", project_name, patch_data)
+    patch = json.dumps({"spec": {"destinations": dest_objects}})
+    return await driver.run(
+        "patch", "appproject", project_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("DeleteAppProject", Surface.CLI)
@@ -255,9 +281,9 @@ async def delete_app_project_cli(
     driver: KubectlDriver,
     key: tuple[str, str],
 ) -> ActionResult:
-    """Delete an AppProject."""
+    """Delete an AppProject via oc delete."""
     _, project_name = key
-    return await driver.delete("appproject", project_name)
+    return await driver.run("delete", "appproject", project_name, "--wait=false")
 
 
 # =============================================================================
@@ -274,30 +300,24 @@ async def create_application_cli(
     repo: str,
     dest_ns: str,
 ) -> ActionResult:
-    """Create an Argo CD Application."""
-    argocd_ns = driver.config.namespace or "openshift-gitops"
-
-    manifest = {
-        "apiVersion": "argoproj.io/v1alpha1",
-        "kind": "Application",
-        "metadata": {
-            "name": app_name,
-            "namespace": argocd_ns,
-        },
-        "spec": {
-            "project": project,
-            "source": {
-                "repoURL": repo,
-                "targetRevision": "HEAD",
-                "path": ".",
-            },
-            "destination": {
-                "server": "https://kubernetes.default.svc",
-                "namespace": dest_ns,
-            },
-        },
-    }
-    return await driver.apply_manifest(manifest)
+    """Create an Argo CD Application via oc apply."""
+    ns = driver.config.namespace or "openshift-gitops"
+    return await driver.run("apply", "-f", "-", stdin=(
+        f"apiVersion: argoproj.io/v1alpha1\n"
+        f"kind: Application\n"
+        f"metadata:\n"
+        f"  name: {app_name}\n"
+        f"  namespace: {ns}\n"
+        f"spec:\n"
+        f"  project: {project}\n"
+        f"  source:\n"
+        f"    repoURL: {repo}\n"
+        f"    targetRevision: HEAD\n"
+        f"    path: .\n"
+        f"  destination:\n"
+        f"    server: https://kubernetes.default.svc\n"
+        f"    namespace: {dest_ns}\n"
+    ))
 
 
 @action_impl("SyncApplication", Surface.CLI)
@@ -305,18 +325,21 @@ async def sync_application_cli(
     driver: KubectlDriver,
     key: tuple[str, str],
 ) -> ActionResult:
-    """Trigger a sync on an application via kubectl annotation patch."""
+    """Trigger a sync via oc annotation patch."""
     import time
 
     _, app_name = key
-    patch_data = {
+    patch = json.dumps({
         "metadata": {
             "annotations": {
                 "argocd.argoproj.io/refresh": str(time.time()),
             },
         },
-    }
-    return await driver.patch("application", app_name, patch_data)
+    })
+    return await driver.run(
+        "patch", "application", app_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("EnableAutoSync", Surface.CLI)
@@ -326,9 +349,9 @@ async def enable_auto_sync_cli(
     prune: bool,
     self_heal: bool,
 ) -> ActionResult:
-    """Enable automated sync policy on an application."""
+    """Enable automated sync policy via oc patch."""
     _, app_name = key
-    patch_data = {
+    patch = json.dumps({
         "spec": {
             "syncPolicy": {
                 "automated": {
@@ -337,8 +360,11 @@ async def enable_auto_sync_cli(
                 },
             },
         },
-    }
-    return await driver.patch("application", app_name, patch_data)
+    })
+    return await driver.run(
+        "patch", "application", app_name,
+        "--type=merge", f"-p={patch}",
+    )
 
 
 @action_impl("DisableAutoSync", Surface.CLI)
@@ -346,13 +372,15 @@ async def disable_auto_sync_cli(
     driver: KubectlDriver,
     key: tuple[str, str],
 ) -> ActionResult:
-    """Disable automated sync, reverting to manual."""
+    """Disable automated sync via oc json patch."""
     _, app_name = key
-    # Remove the automated sync policy by setting it to null
-    patch_data = json.dumps([
+    patch = json.dumps([
         {"op": "remove", "path": "/spec/syncPolicy/automated"},
     ])
-    return await driver.patch("application", app_name, patch_data, patch_type="json")
+    return await driver.run(
+        "patch", "application", app_name,
+        "--type=json", f"-p={patch}",
+    )
 
 
 @action_impl("DeleteApplication", Surface.CLI)
@@ -360,6 +388,6 @@ async def delete_application_cli(
     driver: KubectlDriver,
     key: tuple[str, str],
 ) -> ActionResult:
-    """Delete an Argo CD Application."""
+    """Delete an Application via oc delete."""
     _, app_name = key
-    return await driver.delete("application", app_name)
+    return await driver.run("delete", "application", app_name, "--wait=false")
