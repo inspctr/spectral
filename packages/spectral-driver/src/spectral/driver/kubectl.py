@@ -302,9 +302,12 @@ class KubectlDriver:
             cmd += ["--kubeconfig", self.config.kubeconfig]
         if self.config.context:
             cmd += ["--context", self.config.context]
-        # Don't add namespace for login/project-level commands
+        # Don't add namespace for login/project-level commands or if already specified
         ns_exempt = {"login", "new-project", "project", "version", "cluster-info"}
-        if self.config.namespace and args and args[0] not in ns_exempt:
+        has_explicit_ns = "-n" in args or "--namespace" in args or any(
+            a.startswith("--namespace=") for a in args
+        )
+        if self.config.namespace and args and args[0] not in ns_exempt and not has_explicit_ns:
             cmd += ["-n", self.config.namespace]
         cmd += list(args)
         return cmd

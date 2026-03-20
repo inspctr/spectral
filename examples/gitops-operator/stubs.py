@@ -43,8 +43,8 @@ async def create_argocd_cli(
         f"  name: {ns}\n"
     ))
 
-    # Apply ArgoCD CR
-    result = await driver.run("apply", "-f", "-", stdin=(
+    # Apply ArgoCD CR — override namespace since it may differ from driver default
+    result = await driver.run("-n", ns, "apply", "-f", "-", stdin=(
         f"apiVersion: argoproj.io/v1beta1\n"
         f"kind: ArgoCD\n"
         f"metadata:\n"
@@ -57,10 +57,11 @@ async def create_argocd_cli(
     ))
 
     if result.success:
-        await driver.wait_for(
+        await driver.run(
+            "-n", ns, "wait",
             f"argocd/{instance_name}",
-            condition="jsonpath=.status.phase=Available",
-            timeout=driver.config.timeout,
+            f"--for=jsonpath=.status.phase=Available",
+            f"--timeout={driver.config.timeout}s",
         )
     return result
 
