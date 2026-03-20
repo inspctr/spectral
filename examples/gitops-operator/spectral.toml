@@ -28,7 +28,7 @@ params = {namespace = "ns"}
 
 [sub_models.argocd.surfaces.cli]
 stubs = "argocd_stubs.py"
-binary = "argocd"
+binary = "oc"
 # server_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
 
 # Uncomment when API stubs are implemented:
