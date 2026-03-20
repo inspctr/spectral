@@ -28,6 +28,7 @@ from spectral.core.types import FizzSpec, Surface
 from spectral.driver.base import DriverRegistry, KubeConfig
 from spectral.driver.kubectl import KubectlDriver
 from spectral.driver.loader import load_stubs_module, register_stubs
+from spectral.explorer.builder import SubModelSpec
 
 console = Console()
 
@@ -48,7 +49,7 @@ _DRIVER_FACTORIES: dict[Surface, Any] = {
 def _load_from_project(
     project_path: str | Path,
     surface_filter: str | None = None,
-) -> tuple[FizzSpec, DriverRegistry, ProjectConfig]:
+) -> tuple[FizzSpec, DriverRegistry, ProjectConfig, list[SubModelSpec]]:
     """Load spec, stubs, and drivers from a spectral.toml project."""
     config = ProjectConfig.load(project_path)
     parser = FizzParser()
@@ -80,7 +81,49 @@ def _load_from_project(
             driver = factory(surface_config.params)
             registry.register_driver(surface_enum, driver)
 
-    return spec, registry, config
+    # Load sub-models
+    sub_model_specs: list[SubModelSpec] = []
+    for sm_name, sm_config in config.sub_models.items():
+        sm_spec_path = config.sub_model_spec_path(sm_name)
+        if not sm_spec_path.exists():
+            console.print(f"[yellow]Sub-model spec not found: {sm_spec_path}, skipping.[/yellow]")
+            continue
+
+        sm_spec = parser.parse_file(str(sm_spec_path))
+
+        # Load sub-model stubs
+        for surface_name, surface_config in sm_config.surfaces.items():
+            surface_enum = _SURFACE_MAP.get(surface_name)
+            if surface_enum is None:
+                continue
+            if surface_filter and surface_name != surface_filter:
+                continue
+
+            sm_stubs_path = config.sub_model_stubs_path(sm_name, surface_name)
+            if not sm_stubs_path.exists():
+                console.print(f"[yellow]Sub-model stubs not found: {sm_stubs_path}, skipping.[/yellow]")
+                continue
+
+            module = load_stubs_module(sm_stubs_path)
+            register_stubs(module, registry)
+
+            # Create driver for sub-model surface if not already registered
+            factory = _DRIVER_FACTORIES.get(surface_enum)
+            if factory and surface_enum not in registry._drivers:
+                driver = factory(surface_config.params)
+                registry.register_driver(surface_enum, driver)
+
+        sub_model_specs.append(SubModelSpec(
+            name=sm_name,
+            spec=sm_spec,
+            created_by=sm_config.created_by,
+            destroyed_by=sm_config.destroyed_by,
+            instance_var=sm_config.instance_var,
+            ready_when=sm_config.ready_when,
+            param_mapping=sm_config.param_mapping,
+        ))
+
+    return spec, registry, config, sub_model_specs
 
 
 def _load_from_args(
@@ -210,7 +253,7 @@ def smoke(
         validate_stubs_against_spec,
     )
 
-    spec, registry, project_config = _resolve_project_or_args(
+    spec, registry, project_config, sub_models = _resolve_project_or_args(
         project, spec_file, stubs, namespace, context, kubeconfig, surface_filter,
     )
 
@@ -228,9 +271,17 @@ def smoke(
 
     console.print(f"  {len(registered)} action binding(s) registered")
 
-    # Validate stubs against spec
+    # Validate stubs against spec (include sub-model specs and injected params)
     if not no_validate and registered:
-        report = validate_stubs_against_spec(spec, registry)
+        extra_specs = [sm.spec for sm in sub_models]
+        injected_params: set[str] = set()
+        for sm in sub_models:
+            injected_params.add(sm.instance_var)
+            if sm.param_mapping:
+                injected_params.update(sm.param_mapping.keys())
+        report = validate_stubs_against_spec(
+            spec, registry, extra_specs=extra_specs, injected_params=injected_params,
+        )
         for w in report.warnings:
             console.print(f"  [yellow]warning:[/yellow] {w}")
         if not report.ok:
@@ -292,6 +343,7 @@ def smoke(
 @click.option("--kubeconfig", default=None, help="Path to kubeconfig file (with --spec).")
 @click.option("--max-examples", default=50, help="Hypothesis max examples.")
 @click.option("--stateful-step-count", default=10, help="Max steps per test case.")
+@click.option("--model-only", is_flag=True, help="Skip stubs — explore model state only.")
 def explore(
     project: Path | None,
     spec_file: Path | None,
@@ -302,33 +354,44 @@ def explore(
     kubeconfig: str | None,
     max_examples: int,
     stateful_step_count: int,
+    model_only: bool,
 ) -> None:
     """Run full Hypothesis exploratory testing against a .fizz spec.
 
     \b
     From a project directory:
-        spectral-explore explore tests/gitops-operator/
-        spectral-explore explore tests/gitops-operator/ --surface cli
+        spectral-explore explore examples/gitops-operator/
+        spectral-explore explore examples/gitops-operator/ --surface cli
 
     \b
     Model-only (no stubs, no cluster):
+        spectral-explore explore examples/gitops-operator/ --model-only
         spectral-explore explore --spec spec.fizz
     """
     from hypothesis import HealthCheck, settings as h_settings
 
     from spectral.explorer.builder import build_state_machine
 
-    spec, registry, project_config = _resolve_project_or_args(
-        project, spec_file, stubs, namespace, context, kubeconfig, surface_filter,
-    )
+    if model_only:
+        # Model-only: load spec and sub-models but skip stubs/drivers
+        spec, registry, project_config, sub_models = _resolve_model_only(
+            project, spec_file,
+        )
+    else:
+        spec, registry, project_config, sub_models = _resolve_project_or_args(
+            project, spec_file, stubs, namespace, context, kubeconfig, surface_filter,
+        )
 
     registered = registry.all_bindings()
     if not registered:
         console.print("[yellow]No stubs loaded — running model-only exploration.[/yellow]")
 
+    if sub_models:
+        console.print(f"  Sub-models: {', '.join(sm.name for sm in sub_models)}")
+
     console.print(f"Exploring (max_examples={max_examples}, steps={stateful_step_count})")
 
-    machine_cls = build_state_machine(spec, registry)
+    machine_cls = build_state_machine(spec, registry, sub_models=sub_models or None)
 
     test_settings = h_settings(
         max_examples=max_examples,
@@ -374,6 +437,42 @@ def _resolve_spec(project: Path | None, spec_file: Path | None) -> FizzSpec:
         raise click.UsageError("Provide a project directory or --spec path.")
 
 
+def _resolve_model_only(
+    project: Path | None,
+    spec_file: Path | None,
+) -> tuple[FizzSpec, DriverRegistry, ProjectConfig | None, list[SubModelSpec]]:
+    """Load spec and sub-models for model-only exploration (no stubs/drivers)."""
+    parser = FizzParser()
+    registry = DriverRegistry()
+
+    if project:
+        config = ProjectConfig.load(project)
+        spec = parser.parse_file(str(config.spec_path))
+
+        sub_model_specs: list[SubModelSpec] = []
+        for sm_name, sm_config in config.sub_models.items():
+            sm_spec_path = config.sub_model_spec_path(sm_name)
+            if not sm_spec_path.exists():
+                console.print(f"[yellow]Sub-model spec not found: {sm_spec_path}, skipping.[/yellow]")
+                continue
+            sm_spec = parser.parse_file(str(sm_spec_path))
+            sub_model_specs.append(SubModelSpec(
+                name=sm_name,
+                spec=sm_spec,
+                created_by=sm_config.created_by,
+                destroyed_by=sm_config.destroyed_by,
+                instance_var=sm_config.instance_var,
+                ready_when=sm_config.ready_when,
+                param_mapping=sm_config.param_mapping,
+            ))
+        return spec, registry, config, sub_model_specs
+    elif spec_file:
+        spec = parser.parse_file(str(spec_file))
+        return spec, registry, None, []
+    else:
+        raise click.UsageError("Provide a project directory or --spec path.")
+
+
 def _resolve_project_or_args(
     project: Path | None,
     spec_file: Path | None,
@@ -382,14 +481,14 @@ def _resolve_project_or_args(
     context: str | None,
     kubeconfig: str | None,
     surface_filter: str | None,
-) -> tuple[FizzSpec, DriverRegistry, ProjectConfig | None]:
+) -> tuple[FizzSpec, DriverRegistry, ProjectConfig | None, list[SubModelSpec]]:
     """Resolve spec + registry from either project config or explicit args."""
     if project:
-        spec, registry, config = _load_from_project(project, surface_filter)
-        return spec, registry, config
+        spec, registry, config, sub_models = _load_from_project(project, surface_filter)
+        return spec, registry, config, sub_models
     elif spec_file:
         spec, registry = _load_from_args(spec_file, stubs, namespace, context, kubeconfig)
-        return spec, registry, None
+        return spec, registry, None, []
     else:
         raise click.UsageError("Provide a project directory or --spec path.")
 

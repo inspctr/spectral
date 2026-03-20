@@ -44,6 +44,8 @@ class ValidationReport:
 def validate_stubs_against_spec(
     spec: FizzSpec,
     registry: DriverRegistry,
+    extra_specs: list[FizzSpec] | None = None,
+    injected_params: set[str] | None = None,
 ) -> ValidationReport:
     """Check that registered stub signatures match the spec's nondet bindings.
 
@@ -52,22 +54,29 @@ def validate_stubs_against_spec(
     match the spec's `any` variable names.
 
     Args:
-        spec: Parsed .fizz specification.
+        spec: Parsed .fizz specification (parent).
         registry: DriverRegistry with stubs registered.
+        extra_specs: Additional specs to validate against (e.g. sub-model specs).
+        injected_params: Parameter names injected by the framework (e.g.
+            sub-model instance_var and param_mapping keys) that stubs may
+            accept but aren't nondet variables.
 
     Returns:
         ValidationReport with any mismatches found.
     """
     mismatches: list[StubMismatch] = []
     warnings: list[str] = []
+    injected = injected_params or set()
 
-    # Build action name -> nondet variable names map
+    # Build action name -> nondet variable names map from all specs
     action_nondets: dict[str, list[str]] = {}
     action_names_in_spec = set()
-    for action in spec.actions:
-        action_names_in_spec.add(action.name)
-        if action.nondets:
-            action_nondets[action.name] = [nd.variable for nd in action.nondets]
+    all_specs = [spec] + (extra_specs or [])
+    for s in all_specs:
+        for action in s.actions:
+            action_names_in_spec.add(action.name)
+            if action.nondets:
+                action_nondets[action.name] = [nd.variable for nd in action.nondets]
 
     # Check each registered stub
     for action_name, surface in registry.all_bindings():
@@ -93,8 +102,9 @@ def validate_stubs_against_spec(
         spec_vars = action_nondets.get(action_name, [])
 
         if not spec_vars:
-            # Action has no nondets — stub shouldn't expect params
-            if stub_params:
+            # Action has no nondets — stub shouldn't expect params (except injected)
+            non_injected = [p for p in stub_params if p not in injected]
+            if non_injected:
                 mismatches.append(StubMismatch(
                     action_name=action_name,
                     surface=surface,
@@ -112,7 +122,7 @@ def validate_stubs_against_spec(
         spec_set = set(spec_vars)
 
         missing_in_stub = spec_set - stub_set
-        extra_in_stub = stub_set - spec_set
+        extra_in_stub = stub_set - spec_set - injected
 
         if missing_in_stub or extra_in_stub:
             parts = []
