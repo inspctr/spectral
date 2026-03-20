@@ -1,0 +1,362 @@
+"""FizzBee-dialect parser — converts .fizz source into FizzSpec."""
+
+from __future__ import annotations
+
+import re
+import textwrap
+
+from spectral.core.types import (
+    ActionDef,
+    FizzSpec,
+    InitBlock,
+    InvariantDef,
+    NondetChoice,
+    RoleDef,
+)
+
+# Block header patterns (must appear at column 0)
+_ACTION_RE = re.compile(
+    r"^(?P<prefix>(?:atomic|fair)\s+)?action\s+(?P<name>\w+)\s*:"
+)
+_ASSERTION_RE = re.compile(
+    r"^always\s+assertion\s+(?P<name>\w+)\s*:"
+)
+_ROLE_RE = re.compile(
+    r"^role\s+(?P<name>\w+)\s*:"
+)
+
+# Inside action bodies
+_ANY_RE = re.compile(
+    r"^(?P<indent>\s*)any\s+(?P<var>\w+)\s+in\s+(?P<expr>.+)\s*:\s*$"
+)
+
+
+class FizzParseError(Exception):
+    """Raised when a .fizz file cannot be parsed."""
+
+    def __init__(self, message: str, line: int | None = None) -> None:
+        self.line = line
+        prefix = f"line {line}: " if line is not None else ""
+        super().__init__(f"{prefix}{message}")
+
+
+class FizzParser:
+    """
+    Parses FizzBee-dialect .fizz files into FizzSpec.
+
+    Structural keywords recognized:
+      action <Name>:           — state transition (implicit yield points)
+      atomic action <Name>:    — state transition (no interleaving)
+      any <var> in <expr>:     — nondeterministic choice
+      always assertion <Name>: — safety invariant
+      role <Name>:             — actor definition
+      fair action <Name>:      — (noted but not used for liveness)
+
+    Everything else is Python/Starlark body code.
+    """
+
+    def parse(self, source: str) -> FizzSpec:
+        """Parse a .fizz source string into a FizzSpec."""
+        lines = source.split("\n")
+        blocks = self._identify_blocks(lines)
+        return self._build_spec(source, blocks)
+
+    def parse_file(self, path: str) -> FizzSpec:
+        """Parse a .fizz file into a FizzSpec."""
+        with open(path) as f:
+            return self.parse(f.read())
+
+    def _identify_blocks(
+        self, lines: list[str]
+    ) -> list[dict[str, object]]:
+        """
+        Identify block structure by scanning for keyword headers at column 0.
+        Returns a list of block descriptors with type, name, metadata, and body lines.
+        """
+        blocks: list[dict[str, object]] = []
+        preamble_lines: list[str] = []
+        current_block: dict[str, object] | None = None
+
+        for line_num, line in enumerate(lines):
+            stripped = line.strip()
+
+            # Skip blank lines and comments when not inside a block
+            if current_block is None and (not stripped or stripped.startswith("#")):
+                continue
+
+            # Try matching block headers (only at column 0, non-indented)
+            if line and not line[0].isspace():
+                header = self._match_header(line, line_num)
+                if header is not None:
+                    if current_block is not None:
+                        blocks.append(current_block)
+                    current_block = header
+                    continue
+
+                # Non-header, non-comment at column 0 before any block → state var
+                if current_block is None and stripped and not stripped.startswith("#"):
+                    preamble_lines.append(line)
+                    continue
+
+            # Inside a block — collect body lines
+            if current_block is not None:
+                body_lines = current_block["body_lines"]
+                assert isinstance(body_lines, list)
+                body_lines.append(line)
+
+        # Close last block
+        if current_block is not None:
+            blocks.append(current_block)
+
+        # Prepend preamble as a special block if non-empty
+        if preamble_lines:
+            blocks.insert(0, {
+                "type": "preamble",
+                "body_lines": preamble_lines,
+                "line_num": 0,
+            })
+
+        return blocks
+
+    def _match_header(
+        self, line: str, line_num: int
+    ) -> dict[str, object] | None:
+        """Try to match a block header. Returns block descriptor or None."""
+        m = _ACTION_RE.match(line)
+        if m:
+            prefix = (m.group("prefix") or "").strip()
+            return {
+                "type": "action",
+                "name": m.group("name"),
+                "atomic": prefix == "atomic",
+                "fair": prefix == "fair",
+                "body_lines": [],
+                "line_num": line_num,
+            }
+
+        m = _ASSERTION_RE.match(line)
+        if m:
+            return {
+                "type": "assertion",
+                "name": m.group("name"),
+                "body_lines": [],
+                "line_num": line_num,
+            }
+
+        m = _ROLE_RE.match(line)
+        if m:
+            return {
+                "type": "role",
+                "name": m.group("name"),
+                "body_lines": [],
+                "line_num": line_num,
+            }
+
+        return None
+
+    def _build_spec(
+        self, source: str, blocks: list[dict[str, object]]
+    ) -> FizzSpec:
+        """Convert parsed blocks into a FizzSpec."""
+        actions: list[ActionDef] = []
+        invariants: list[InvariantDef] = []
+        roles: list[RoleDef] = []
+        state_vars: dict[str, str] = {}
+        init: InitBlock | None = None
+
+        for block in blocks:
+            btype = block["type"]
+
+            if btype == "preamble":
+                state_vars = self._extract_state_vars(
+                    block["body_lines"]  # type: ignore[arg-type]
+                )
+
+            elif btype == "action":
+                name: str = block["name"]  # type: ignore[assignment]
+                body_lines: list[str] = block["body_lines"]  # type: ignore[assignment]
+                body_text = self._clean_body(body_lines)
+
+                if name == "Init":
+                    init = InitBlock(body=body_text, state_vars=dict(state_vars))
+                    # Also record Init as an action so the checker can use it
+                    actions.append(ActionDef(
+                        name="Init",
+                        atomic=True,
+                        body=body_text,
+                    ))
+                else:
+                    nondets, guard, remaining_body = self._extract_nondets_and_guard(
+                        body_text
+                    )
+                    actions.append(ActionDef(
+                        name=name,
+                        atomic=bool(block.get("atomic", False)),
+                        fair=bool(block.get("fair", False)),
+                        nondets=nondets,
+                        guard=guard,
+                        body=remaining_body,
+                    ))
+
+            elif btype == "assertion":
+                body_lines = block["body_lines"]  # type: ignore[assignment]
+                body_text = self._clean_body(body_lines)
+                invariants.append(InvariantDef(
+                    name=block["name"],  # type: ignore[arg-type]
+                    body=body_text,
+                ))
+
+            elif btype == "role":
+                body_lines = block["body_lines"]  # type: ignore[assignment]
+                body_text = self._clean_body(body_lines)
+                roles.append(RoleDef(
+                    name=block["name"],  # type: ignore[arg-type]
+                    body=body_text,
+                ))
+
+        if init is None:
+            # Synthesize init from preamble state vars if no explicit Init action
+            if state_vars:
+                init_body = "\n".join(f"{k} = {v}" for k, v in state_vars.items())
+                init = InitBlock(body=init_body, state_vars=state_vars)
+            else:
+                init = InitBlock(body="")
+
+        return FizzSpec(
+            source=source,
+            init=init,
+            actions=actions,
+            invariants=invariants,
+            roles=roles,
+            state_vars=state_vars,
+        )
+
+    def _clean_body(self, body_lines: list[str]) -> str:
+        """Dedent and strip trailing whitespace from body lines."""
+        # Remove trailing lines that are blank or unindented (comments, section markers)
+        while body_lines:
+            line = body_lines[-1]
+            stripped = line.strip()
+            if not stripped:
+                body_lines = body_lines[:-1]
+            elif not line[0].isspace():
+                # Unindented line leaked into block body (e.g. "# --- Actions ---")
+                body_lines = body_lines[:-1]
+            else:
+                break
+        if not body_lines:
+            return ""
+        return textwrap.dedent("\n".join(body_lines)).strip()
+
+    def _extract_state_vars(self, lines: list[str]) -> dict[str, str]:
+        """Extract top-level variable assignments from preamble lines."""
+        state_vars: dict[str, str] = {}
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Match simple assignments: name = expr
+            m = re.match(r"^(\w+)\s*=\s*(.+)$", stripped)
+            if m:
+                state_vars[m.group(1)] = m.group(2).strip()
+        return state_vars
+
+    def _extract_nondets_and_guard(
+        self, body: str
+    ) -> tuple[list[NondetChoice], str | None, str]:
+        """
+        Extract `any x in expr:` bindings and optional guard from an action body.
+
+        Skips leading docstrings, peels off `any` bindings from the outside in,
+        then checks if the remaining code is wrapped in a single `if` (guard).
+
+        Returns (nondets, guard_expr_or_none, remaining_body).
+        """
+        nondets: list[NondetChoice] = []
+        lines = body.split("\n")
+
+        # Skip leading docstrings (triple-quoted strings)
+        lines = self._skip_docstring(lines)
+
+        # Peel off `any` bindings layer by layer
+        while lines:
+            m = _ANY_RE.match(lines[0])
+            if m:
+                nondets.append(NondetChoice(
+                    variable=m.group("var"),
+                    domain_expr=m.group("expr").strip(),
+                ))
+                # The rest of the body is indented under this `any` — dedent it
+                rest = lines[1:]
+                if rest:
+                    lines = textwrap.dedent("\n".join(rest)).split("\n")
+                else:
+                    lines = []
+            else:
+                break
+
+        remaining = "\n".join(lines).strip()
+        if not remaining:
+            return nondets, None, ""
+
+        # Check if the entire remaining body is wrapped in a single `if`
+        guard, inner_body = self._extract_guard(remaining)
+        return nondets, guard, inner_body if guard else remaining
+
+    @staticmethod
+    def _skip_docstring(lines: list[str]) -> list[str]:
+        """Skip a leading triple-quoted docstring, returning remaining lines."""
+        if not lines:
+            return lines
+        first = lines[0].strip()
+        if not (first.startswith('"""') or first.startswith("'''")):
+            return lines
+        quote = first[:3]
+        # Single-line docstring: """text"""
+        if first.count(quote) >= 2 and first.endswith(quote) and len(first) > 6:
+            return lines[1:]
+        # Multi-line docstring
+        for i in range(1, len(lines)):
+            if quote in lines[i]:
+                return lines[i + 1:]
+        return lines
+
+    def _extract_guard(self, body: str) -> tuple[str | None, str]:
+        """
+        If the body is a single `if <expr>:` wrapping all remaining code,
+        extract the condition as a guard and return the inner body.
+
+        Returns (guard_expr, inner_body) or (None, original_body).
+        """
+        lines = body.split("\n")
+        if not lines:
+            return None, body
+
+        first = lines[0].strip()
+        # Match `if <expr>:` but not `if ... else` on the same line
+        m = re.match(r"^if\s+(.+)\s*:\s*$", first)
+        if not m:
+            return None, body
+
+        # Check that all remaining lines are indented (part of the if body)
+        # and there's no `else`/`elif` at the same level
+        rest = lines[1:]
+        if not rest:
+            return None, body
+
+        for line in rest:
+            if not line.strip():
+                continue
+            # If a non-blank line is at column 0, the `if` doesn't wrap everything
+            if line[0] != " " and line[0] != "\t":
+                return None, body
+            # Check for else/elif at the original indent level
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip())
+            first_indent = len(rest[0]) - len(rest[0].lstrip()) if rest[0].strip() else 0
+            if indent == 0 and (stripped.startswith("else") or stripped.startswith("elif")):
+                return None, body
+
+        guard_expr = m.group(1).strip()
+        inner = textwrap.dedent("\n".join(rest)).strip()
+        return guard_expr, inner

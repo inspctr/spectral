@@ -1,0 +1,23 @@
+[project]
+name = "spectral-explorer"
+version = "0.1.0"
+description = "Property-based exploratory testing for Spectral"
+requires-python = ">=3.13"
+dependencies = [
+    "spectral-core",
+    "spectral-checker",
+    "spectral-driver",
+    "hypothesis>=6.100",
+    "click>=8.1",
+    "rich>=13.0",
+]
+
+[project.scripts]
+spectral-explore = "spectral.explorer.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spectral"]

@@ -1,0 +1,93 @@
+"""Core type definitions for the Spectral model format."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class Surface(Enum):
+    """Execution surface for an action."""
+
+    CLI = "cli"
+    API = "api"
+    WEB_UI = "web_ui"
+
+
+@dataclass
+class NondetChoice:
+    """A nondeterministic choice binding from `any x in expr`."""
+
+    variable: str
+    domain_expr: str
+
+
+@dataclass
+class Parameter:
+    """A parameter for an action stub."""
+
+    name: str
+    type_hint: str
+    default: str | None = None
+
+
+@dataclass
+class ActionDef:
+    """Definition of a single action in a .fizz spec."""
+
+    name: str
+    atomic: bool
+    nondets: list[NondetChoice] = field(default_factory=list)
+    guard: str | None = None
+    body: str = ""
+    surfaces: list[Surface] = field(default_factory=list)
+    stub: str | None = None
+    fair: bool = False
+
+
+@dataclass
+class InvariantDef:
+    """An always-assertion from a .fizz spec."""
+
+    name: str
+    body: str
+
+
+@dataclass
+class InitBlock:
+    """The initial state setup block."""
+
+    body: str
+    state_vars: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class RoleDef:
+    """An actor/role definition."""
+
+    name: str
+    actions: list[str] = field(default_factory=list)
+    body: str = ""
+
+
+@dataclass
+class ActionStub:
+    """Generated instrumentation skeleton for one action on one surface."""
+
+    action_name: str
+    surface: Surface
+    code: str
+    parameters: list[Parameter] = field(default_factory=list)
+    expected_observation: str | None = None
+
+
+@dataclass
+class FizzSpec:
+    """Parsed .fizz specification — the central interchange type."""
+
+    source: str
+    init: InitBlock
+    actions: list[ActionDef] = field(default_factory=list)
+    invariants: list[InvariantDef] = field(default_factory=list)
+    roles: list[RoleDef] = field(default_factory=list)
+    state_vars: dict[str, str] = field(default_factory=dict)

@@ -1,0 +1,63 @@
+# spec: k8s_operator.fizz
+#
+# Model of a Kubernetes operator that manages FooCluster custom resources.
+# From the design doc — used as reference fixture for parser/checker tests.
+
+# --- State ---
+
+clusters = {}
+events = []
+
+# --- Init ---
+
+action Init:
+    clusters = {}
+    events = []
+
+# --- Actions ---
+
+action CreateCluster:
+    """Create a new FooCluster custom resource."""
+    any name in ["test-cluster", "prod-cluster"]:
+        any replicas in [1, 3, 5]:
+            any version in ["v1.0", "v1.1", "v2.0"]:
+                if name not in clusters:
+                    clusters[name] = {
+                        "status": "Provisioning",
+                        "replicas": replicas,
+                        "version": version,
+                    }
+
+atomic action ScaleCluster:
+    """Scale an existing FooCluster."""
+    any name in clusters:
+        any new_replicas in [1, 3, 5]:
+            if clusters[name]["status"] == "Ready":
+                clusters[name]["replicas"] = new_replicas
+                clusters[name]["status"] = "Scaling"
+
+action ReconcileLoop:
+    """Operator reconciliation cycle — eventually moves Provisioning/Scaling to Ready."""
+    any name in clusters:
+        if clusters[name]["status"] in ("Provisioning", "Scaling"):
+            clusters[name]["status"] = "Ready"
+
+action DeleteCluster:
+    """Delete a FooCluster."""
+    any name in clusters:
+        del clusters[name]
+
+# --- Invariants ---
+
+always assertion NoOrphanedResources:
+    """Every cluster in Ready state should have replicas > 0."""
+    return all(
+        c["replicas"] > 0
+        for c in clusters.values()
+        if c["status"] == "Ready"
+    )
+
+always assertion ValidStatuses:
+    """Cluster status is always one of the known values."""
+    valid = {"Provisioning", "Ready", "Scaling", "Terminating"}
+    return all(c["status"] in valid for c in clusters.values())

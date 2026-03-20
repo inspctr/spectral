@@ -1,0 +1,35 @@
+# spec: counter.fizz
+#
+# Simple counter model for testing the parser and checker.
+
+# --- State ---
+
+x = 0
+
+# --- Init ---
+
+action Init:
+    x = 0
+
+# --- Actions ---
+
+action Increment:
+    if x < 10:
+        x = x + 1
+
+action Decrement:
+    if x > 0:
+        x = x - 1
+
+atomic action Reset:
+    x = 0
+
+# --- Invariants ---
+
+always assertion Bounded:
+    """Counter stays within bounds."""
+    return 0 <= x <= 10
+
+always assertion NonNegative:
+    """Counter is never negative."""
+    return x >= 0

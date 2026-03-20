@@ -1,0 +1,27 @@
+# spec: buggy_counter.fizz
+#
+# Counter with a deliberate bug: Increment has no upper bound guard.
+
+# --- State ---
+
+x = 0
+
+# --- Init ---
+
+action Init:
+    x = 0
+
+# --- Actions ---
+
+action Increment:
+    x = x + 1
+
+action Decrement:
+    if x > 0:
+        x = x - 1
+
+# --- Invariants ---
+
+always assertion Bounded:
+    """Counter should stay within 0..5."""
+    return 0 <= x <= 5

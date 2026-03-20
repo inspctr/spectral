@@ -1,0 +1,20 @@
+[project]
+name = "spectral-modeler"
+version = "0.1.0"
+description = "Documentation to model pipeline for Spectral"
+requires-python = ">=3.13"
+dependencies = [
+    "spectral-core",
+    "spectral-checker",
+    "click>=8.1",
+]
+
+[project.scripts]
+spectral-model = "spectral.modeler.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spectral"]
