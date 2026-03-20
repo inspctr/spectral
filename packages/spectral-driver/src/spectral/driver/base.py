@@ -1,0 +1,125 @@
+"""Core abstractions for the driver framework.
+
+Defines the Driver protocol, DriverRegistry, ObservedState, and configuration
+types. All surface-specific drivers implement the Driver protocol.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol
+
+from spectral.core.results import ActionResult
+from spectral.core.types import Surface
+
+
+@dataclass
+class ObservedState:
+    """Snapshot of system state after an action."""
+
+    data: dict[str, Any]
+    timestamp: float
+    surface: Surface
+    raw: Any = None
+
+
+@dataclass
+class DriverConfig:
+    """Base configuration for all drivers."""
+
+    timeout: int = 60
+
+
+@dataclass
+class KubeConfig(DriverConfig):
+    """Configuration for the Kubernetes CLI driver."""
+
+    namespace: str | None = None
+    context: str | None = None
+    kubeconfig: str | None = None
+
+
+class Driver(Protocol):
+    """A surface-specific action executor."""
+
+    async def execute(self, action: str, **params: Any) -> ActionResult: ...
+    async def observe(self, resource: str) -> ObservedState: ...
+    async def setup(self) -> None: ...
+    async def teardown(self) -> None: ...
+
+
+# Type for a bound action implementation: async fn(driver, **params) -> ActionResult
+ActionImpl = Callable[..., Any]
+
+
+@dataclass
+class BoundAction:
+    """An action implementation bound to its driver and metadata."""
+
+    action_name: str
+    surface: Surface
+    impl: ActionImpl
+    driver: Driver
+
+    async def __call__(self, **params: Any) -> ActionResult:
+        return await self.impl(self.driver, **params)
+
+
+class DriverRegistry:
+    """Maps (action_name, surface) to driver + implementation.
+
+    The registry is the central coordination point: stubs register themselves
+    via @action_impl, then the explorer or CLI looks up implementations by
+    action name and surface.
+    """
+
+    def __init__(self) -> None:
+        self._impls: dict[tuple[str, Surface], ActionImpl] = {}
+        self._drivers: dict[Surface, Driver] = {}
+        self._action_surfaces: dict[str, list[Surface]] = defaultdict(list)
+
+    def register_driver(self, surface: Surface, driver: Driver) -> None:
+        """Register a driver instance for a surface."""
+        self._drivers[surface] = driver
+
+    def register(self, action: str, surface: Surface, impl: ActionImpl) -> None:
+        """Register an action implementation for a specific surface."""
+        key = (action, surface)
+        self._impls[key] = impl
+        if surface not in self._action_surfaces[action]:
+            self._action_surfaces[action].append(surface)
+
+    def get(self, action: str, surface: Surface) -> BoundAction:
+        """Look up a bound action by name and surface."""
+        key = (action, surface)
+        impl = self._impls.get(key)
+        if impl is None:
+            raise KeyError(f"No implementation for action '{action}' on surface '{surface.value}'")
+        driver = self._drivers.get(surface)
+        if driver is None:
+            raise KeyError(f"No driver registered for surface '{surface.value}'")
+        return BoundAction(action_name=action, surface=surface, impl=impl, driver=driver)
+
+    def surfaces_for(self, action: str) -> list[Surface]:
+        """Return the surfaces that have implementations for an action."""
+        return list(self._action_surfaces.get(action, []))
+
+    def actions(self) -> list[str]:
+        """Return all registered action names."""
+        return sorted(self._action_surfaces.keys())
+
+    def all_bindings(self) -> list[tuple[str, Surface]]:
+        """Return all registered (action, surface) pairs."""
+        return sorted(self._impls.keys(), key=lambda x: (x[0], x[1].value))
+
+    async def setup_all(self) -> None:
+        """Run setup on all registered drivers."""
+        for driver in self._drivers.values():
+            await driver.setup()
+
+    async def teardown_all(self) -> None:
+        """Run teardown on all registered drivers."""
+        for driver in self._drivers.values():
+            await driver.teardown()
