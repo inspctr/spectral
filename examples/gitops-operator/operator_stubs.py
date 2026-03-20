@@ -64,7 +64,21 @@ async def delete_argocd_cli(
     driver: KubectlDriver,
     instance_name: str,
 ) -> ActionResult:
-    """Delete an ArgoCD instance via oc delete."""
+    """Delete an ArgoCD instance via oc delete.
+
+    Looks up the instance across all namespaces since it may not be in
+    the driver's default namespace.
+    """
+    # Find which namespace the ArgoCD lives in
+    lookup = await driver.run(
+        "get", "argocd", "--all-namespaces",
+        "-o", f"jsonpath={{.items[?(@.metadata.name=='{instance_name}')].metadata.namespace}}",
+    )
+    ns_text = (lookup.response_data or {}).get("text", "") if lookup.success else ""
+    if ns_text:
+        ns = ns_text.split()[0]  # Take first if multiple
+        return await driver.run("-n", ns, "delete", "argocd", instance_name, "--wait=false")
+    # Fallback to default namespace
     return await driver.run("delete", "argocd", instance_name, "--wait=false")
 
 
