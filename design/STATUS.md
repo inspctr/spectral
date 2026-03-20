@@ -86,7 +86,7 @@ possible.
 | `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
 | `validation.py` | Done | Stub parameter validation against spec, roundtrip classification (full/partial/model_only), roundtrip filtering by executability |
-| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands` |
+| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Loads sub-models from spectral.toml. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands`, `--model-only` |
 
 ### spectral-modeler (Doc → Model)
 
@@ -172,7 +172,8 @@ spectral-explore smoke examples/gitops-operator/ --surface cli # one surface
 spectral-explore smoke examples/gitops-operator/ --dry-run     # show plan
 spectral-explore smoke examples/gitops-operator/ --show-commands  # print oc commands
 spectral-explore smoke examples/gitops-operator/ --filter full # only fully-stubbed roundtrips
-spectral-explore explore examples/gitops-operator/             # Hypothesis
+spectral-explore explore examples/gitops-operator/             # Hypothesis (with stubs)
+spectral-explore explore examples/gitops-operator/ --model-only  # model-only (no cluster)
 spectral-explore roundtrips examples/gitops-operator/          # list cycles
 
 # Or without project config:
@@ -218,7 +219,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 | Directory | Description |
 |-----------|-------------|
-| `examples/gitops-operator/` | Split model: `operator.fizz` (13 actions, 3 invariants) + `argocd_instance.fizz` (22 actions, 10 invariants). CLI stubs for `oc` and `argocd`. Sub-model composition verified with 50x10 model-only exploration. |
+| `examples/gitops-operator/` | Split model: `operator.fizz` (13 actions, 3 invariants) + `argocd_instance.fizz` (22 actions, 10 invariants). Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs). Sub-model composition wired end-to-end via CLI. |
 
 ---
 
@@ -306,9 +307,7 @@ with OpenShift GitOps operator v1.20.0 (March 2026).
 
 ## Next Steps
 
-1. **Split stubs** — Separate `operator_stubs.py` (oc CLI) and `argocd_stubs.py` (argocd CLI)
-2. **Wire CLI** — Update `spectral-explore` CLI to load sub-models from spectral.toml and pass to builder
-3. **Integration test** — Test composed model with live cluster end-to-end
-4. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
-5. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
-6. **More surfaces** — Add API and UI stubs for cross-surface parity testing
+1. **Integration test** — Test composed model with live cluster end-to-end
+2. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
+3. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
+4. **More surfaces** — Add API and UI stubs for cross-surface parity testing
