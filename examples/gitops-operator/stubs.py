@@ -4,9 +4,14 @@ These stubs implement the actions from gitops_operator.fizz as real
 kubectl commands. Each @action_impl maps a model action to a CLI surface
 implementation that executes against a live cluster.
 
+Parameters are NOT hardcoded — they come from the .fizz spec's `any` bindings
+via Hypothesis strategies (in explore mode) or from roundtrip traces (in smoke
+mode).
+
 Usage:
-    spectral-driver list examples/gitops-operator/stubs.py
-    spectral-driver run examples/gitops-operator/stubs.py -n openshift-gitops --dry-run
+    spectral-explore explore gitops_operator.fizz --stubs stubs.py
+    spectral-explore smoke gitops_operator.fizz --stubs stubs.py
+    spectral-driver list stubs.py
 """
 
 from spectral.core.results import ActionResult
@@ -20,8 +25,8 @@ from spectral.driver import KubectlDriver, action_impl
 @action_impl("CreateArgoCD", Surface.CLI)
 async def create_argocd_cli(
     driver: KubectlDriver,
-    instance_name: str = "team-a-argocd",
-    namespace: str = "team-a-ns",
+    instance_name: str,
+    ns: str,
 ) -> ActionResult:
     """Create an ArgoCD instance via kubectl apply."""
     manifest = {
@@ -29,7 +34,7 @@ async def create_argocd_cli(
         "kind": "ArgoCD",
         "metadata": {
             "name": instance_name,
-            "namespace": namespace,
+            "namespace": ns,
         },
         "spec": {
             "server": {
@@ -50,7 +55,7 @@ async def create_argocd_cli(
 @action_impl("DeleteArgoCD", Surface.CLI)
 async def delete_argocd_cli(
     driver: KubectlDriver,
-    instance_name: str = "team-a-argocd",
+    instance_name: str,
 ) -> ActionResult:
     """Delete an ArgoCD instance."""
     return await driver.delete("argocd", instance_name)
@@ -59,12 +64,11 @@ async def delete_argocd_cli(
 @action_impl("ScaleArgoCD", Surface.CLI)
 async def scale_argocd_cli(
     driver: KubectlDriver,
-    instance_name: str = "team-a-argocd",
-    component: str = "server_replicas",
-    replicas: int = 2,
+    instance_name: str,
+    component: str,
+    replicas: int,
 ) -> ActionResult:
     """Scale server or repo-server replicas on an ArgoCD instance."""
-    # Map model field names to CRD spec paths
     path_map = {
         "server_replicas": "server",
         "repo_replicas": "repo",
@@ -77,8 +81,8 @@ async def scale_argocd_cli(
 @action_impl("ConfigureHA", Surface.CLI)
 async def configure_ha_cli(
     driver: KubectlDriver,
-    instance_name: str = "team-a-argocd",
-    enabled: bool = True,
+    instance_name: str,
+    enabled: bool,
 ) -> ActionResult:
     """Enable or disable HA on an ArgoCD instance."""
     patch_data = {"spec": {"ha": {"enabled": enabled}}}
@@ -88,12 +92,11 @@ async def configure_ha_cli(
 @action_impl("ConfigureSSO", Surface.CLI)
 async def configure_sso_cli(
     driver: KubectlDriver,
-    instance_name: str = "team-a-argocd",
-    provider: str | None = "dex",
+    instance_name: str,
+    provider: str | None,
 ) -> ActionResult:
     """Configure SSO provider."""
     if provider is None:
-        # Remove SSO config
         patch_data = {"spec": {"sso": None}}
     elif provider == "dex":
         patch_data = {"spec": {"sso": {"dex": {"openShiftOAuth": True}, "provider": "dex"}}}
@@ -110,18 +113,16 @@ async def configure_sso_cli(
 @action_impl("LabelNamespaceForManagement", Surface.CLI)
 async def label_namespace_cli(
     driver: KubectlDriver,
-    ns_name: str = "app-ns-1",
-    argocd_name: str = "team-a-argocd",
+    ns_name: str,
+    argocd_name: str,
 ) -> ActionResult:
     """Label a namespace with argocd.argoproj.io/managed-by."""
-    # First ensure namespace exists
     ns_manifest = {
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": ns_name},
     }
     await driver.apply_manifest(ns_manifest)
-    # Then label it
     return await driver.kubectl(
         "label", "namespace", ns_name,
         f"argocd.argoproj.io/managed-by={argocd_name}",
@@ -132,7 +133,7 @@ async def label_namespace_cli(
 @action_impl("RemoveNamespaceLabel", Surface.CLI)
 async def remove_namespace_label_cli(
     driver: KubectlDriver,
-    ns_name: str = "app-ns-1",
+    ns_name: str,
 ) -> ActionResult:
     """Remove the managed-by label from a namespace."""
     return await driver.kubectl(
@@ -147,15 +148,13 @@ async def remove_namespace_label_cli(
 @action_impl("CreateApplication", Surface.CLI)
 async def create_application_cli(
     driver: KubectlDriver,
-    argocd_name: str = "team-a-argocd",
-    app_name: str = "frontend",
-    project: str = "default",
-    repo: str = "https://github.com/example/app.git",
-    dest_ns: str = "app-ns-1",
+    argocd_name: str,
+    app_name: str,
+    project: str,
+    repo: str,
+    dest_ns: str,
 ) -> ActionResult:
     """Create an Argo CD Application."""
-    # Determine the ArgoCD instance's namespace from the driver config
-    # (in practice, you'd look this up or pass it explicitly)
     argocd_ns = driver.config.namespace or "openshift-gitops"
 
     manifest = {
@@ -184,15 +183,12 @@ async def create_application_cli(
 @action_impl("SyncApplication", Surface.CLI)
 async def sync_application_cli(
     driver: KubectlDriver,
-    app_name: str = "frontend",
+    key: tuple[str, str],
 ) -> ActionResult:
-    """Trigger a sync on an application via kubectl patch.
-
-    Note: In practice you'd use `argocd app sync` or the Argo CD API.
-    This stub uses a kubectl annotation patch to trigger sync, which is
-    a common pattern when argocd CLI isn't available.
-    """
+    """Trigger a sync on an application via kubectl annotation patch."""
     import time
+
+    _, app_name = key
     patch_data = {
         "metadata": {
             "annotations": {
@@ -206,18 +202,20 @@ async def sync_application_cli(
 @action_impl("DeleteApplication", Surface.CLI)
 async def delete_application_cli(
     driver: KubectlDriver,
-    app_name: str = "frontend",
+    key: tuple[str, str],
 ) -> ActionResult:
     """Delete an Argo CD Application."""
+    _, app_name = key
     return await driver.delete("application", app_name)
 
 
 @action_impl("EnableAutoSync", Surface.CLI)
 async def enable_auto_sync_cli(
     driver: KubectlDriver,
-    app_name: str = "frontend",
+    key: tuple[str, str],
 ) -> ActionResult:
     """Enable automated sync policy on an application."""
+    _, app_name = key
     patch_data = {
         "spec": {
             "syncPolicy": {
@@ -237,7 +235,7 @@ async def enable_auto_sync_cli(
 @action_impl("ObserveArgoCD", Surface.CLI)
 async def observe_argocd_cli(
     driver: KubectlDriver,
-    instance_name: str = "team-a-argocd",
+    instance_name: str,
 ) -> ActionResult:
     """Observe the current state of an ArgoCD instance."""
     state = await driver.observe(f"argocd/{instance_name}")
@@ -252,9 +250,10 @@ async def observe_argocd_cli(
 @action_impl("ObserveApplication", Surface.CLI)
 async def observe_application_cli(
     driver: KubectlDriver,
-    app_name: str = "frontend",
+    key: tuple[str, str],
 ) -> ActionResult:
     """Observe the current state of an Application."""
+    _, app_name = key
     state = await driver.observe(f"application/{app_name}")
     return ActionResult(
         success=bool(state.data),
