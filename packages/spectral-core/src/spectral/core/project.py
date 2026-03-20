@@ -4,21 +4,31 @@ A project directory contains:
   - spectral.toml: project config
   - A .fizz spec file
   - One or more stubs files (one per surface)
+  - Optionally, sub-model specs with their own stubs
 
 Example spectral.toml:
 
     [project]
-    spec = "gitops_operator.fizz"
+    spec = "operator.fizz"
+
+    [params]
+    instance_name = "openshift-gitops"
 
     [surfaces.cli]
-    stubs = "cli_stubs.py"
+    stubs = "operator_stubs.py"
     namespace = "openshift-gitops"
-    timeout = 120
 
-    [surfaces.ui]
-    stubs = "ui_stubs.py"
-    url = "https://console.cluster.example.com"
-    browser = "chromium"
+    [sub_models.argocd]
+    spec = "argocd_instance.fizz"
+    created_by = "CreateArgoCD"
+    destroyed_by = "DeleteArgoCD"
+    instance_var = "instance_name"
+    ready_when = "argocd_instances[instance_name]['phase'] == 'Available'"
+    params = {namespace = "ns"}
+
+    [sub_models.argocd.surfaces.cli]
+    stubs = "argocd_stubs.py"
+    binary = "argocd"
 """
 
 from __future__ import annotations
@@ -44,6 +54,34 @@ class SurfaceConfig:
 
 
 @dataclass
+class SubModelConfig:
+    """Configuration for a parameterized sub-model.
+
+    Sub-models are instantiated by a parent action and destroyed by another.
+    Each instance gets its own state, scoped by instance_var.
+    """
+
+    name: str
+    spec: str
+    created_by: str
+    destroyed_by: str
+    instance_var: str
+    ready_when: str | None = None
+    params: dict[str, str] = field(default_factory=dict)
+    surfaces: dict[str, SurfaceConfig] = field(default_factory=dict)
+
+    @property
+    def param_mapping(self) -> dict[str, str]:
+        """Map from sub-model param name → parent nondet variable name.
+
+        E.g. {"namespace": "ns"} means the sub-model's 'namespace' param
+        comes from the parent action's 'ns' nondet variable.
+        The instance_var is always mapped implicitly.
+        """
+        return dict(self.params)
+
+
+@dataclass
 class ProjectConfig:
     """Parsed spectral.toml project configuration."""
 
@@ -51,6 +89,8 @@ class ProjectConfig:
     surfaces: dict[str, SurfaceConfig]
     project_dir: Path
     description: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+    sub_models: dict[str, SubModelConfig] = field(default_factory=dict)
 
     @property
     def spec_path(self) -> Path:
@@ -61,6 +101,12 @@ class ProjectConfig:
 
     def surface_names(self) -> list[str]:
         return list(self.surfaces.keys())
+
+    def sub_model_spec_path(self, sub_model_name: str) -> Path:
+        return self.project_dir / self.sub_models[sub_model_name].spec
+
+    def sub_model_stubs_path(self, sub_model_name: str, surface_name: str) -> Path:
+        return self.project_dir / self.sub_models[sub_model_name].surfaces[surface_name].stubs
 
     @classmethod
     def load(cls, path: str | Path) -> ProjectConfig:
@@ -93,20 +139,30 @@ class ProjectConfig:
             raise ValueError("spectral.toml must have [project] spec = '...'")
 
         description = project.get("description", "")
+        params = dict(data.get("params", {}))
 
-        surfaces: dict[str, SurfaceConfig] = {}
-        for name, surface_data in data.get("surfaces", {}).items():
-            if not isinstance(surface_data, dict):
+        # Parse top-level surfaces
+        surfaces = _parse_surfaces(data.get("surfaces", {}))
+
+        # Parse sub-models
+        sub_models: dict[str, SubModelConfig] = {}
+        for sm_name, sm_data in data.get("sub_models", {}).items():
+            if not isinstance(sm_data, dict):
                 continue
-            stubs = surface_data.pop("stubs", None)
-            if not stubs:
+            sm_spec = sm_data.get("spec")
+            if not sm_spec:
                 raise ValueError(
-                    f"Surface '{name}' in spectral.toml must have stubs = '...'"
+                    f"Sub-model '{sm_name}' must have spec = '...'"
                 )
-            surfaces[name] = SurfaceConfig(
-                name=name,
-                stubs=stubs,
-                params=surface_data,
+            sub_models[sm_name] = SubModelConfig(
+                name=sm_name,
+                spec=sm_spec,
+                created_by=sm_data.get("created_by", ""),
+                destroyed_by=sm_data.get("destroyed_by", ""),
+                instance_var=sm_data.get("instance_var", ""),
+                ready_when=sm_data.get("ready_when"),
+                params=dict(sm_data.get("params", {})),
+                surfaces=_parse_surfaces(sm_data.get("surfaces", {})),
             )
 
         return cls(
@@ -114,4 +170,26 @@ class ProjectConfig:
             surfaces=surfaces,
             project_dir=project_dir.resolve(),
             description=description,
+            params=params,
+            sub_models=sub_models,
         )
+
+
+def _parse_surfaces(surfaces_data: dict[str, Any]) -> dict[str, SurfaceConfig]:
+    """Parse a surfaces dict from TOML data."""
+    surfaces: dict[str, SurfaceConfig] = {}
+    for name, surface_data in surfaces_data.items():
+        if not isinstance(surface_data, dict):
+            continue
+        surface_data = dict(surface_data)  # Don't mutate original
+        stubs = surface_data.pop("stubs", None)
+        if not stubs:
+            raise ValueError(
+                f"Surface '{name}' must have stubs = '...'"
+            )
+        surfaces[name] = SurfaceConfig(
+            name=name,
+            stubs=stubs,
+            params=surface_data,
+        )
+    return surfaces

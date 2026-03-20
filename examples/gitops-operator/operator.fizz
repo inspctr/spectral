@@ -1,0 +1,177 @@
+# spec: operator.fizz
+#
+# Model of the OpenShift GitOps Operator (operator-level actions).
+#
+# Covers:
+#   - ArgoCD instance lifecycle (create, reconcile, delete)
+#   - Namespace management (managed-by labels, resource quotas)
+#   - Operator reconciliation and configuration
+#   - Cluster config namespace grants
+#
+# Per-instance behavior (applications, sync, projects, config) is in
+# argocd_instance.fizz, instantiated as a sub-model per ArgoCD instance.
+
+# =============================================================================
+# State
+# =============================================================================
+
+# ArgoCD instances: name -> {namespace, phase}
+argocd_instances = {}
+
+# Namespaces: name -> {managed_by, has_resource_quota}
+namespaces = {}
+
+# Operator-level config
+operator_config = {
+    "default_instance_disabled": False,
+    "cluster_config_namespaces": [],
+}
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    argocd_instances = {}
+    namespaces = {
+        "openshift-gitops": {
+            "managed_by": None,
+            "has_resource_quota": False,
+        },
+    }
+    operator_config = {
+        "default_instance_disabled": False,
+        "cluster_config_namespaces": [],
+    }
+
+# =============================================================================
+# Operator Reconciliation
+# =============================================================================
+
+action OperatorReconcile:
+    """Operator creates default ArgoCD instance if not disabled."""
+    if not operator_config["default_instance_disabled"]:
+        if "openshift-gitops" not in argocd_instances:
+            argocd_instances["openshift-gitops"] = {
+                "namespace": "openshift-gitops",
+                "phase": "Available",
+            }
+
+action DisableDefaultInstance:
+    """Operator admin disables the default ArgoCD instance via
+    DISABLE_DEFAULT_ARGOCD_INSTANCE=true in Subscription."""
+    if not operator_config["default_instance_disabled"]:
+        operator_config["default_instance_disabled"] = True
+        if "openshift-gitops" in argocd_instances:
+            # Clear managed-by labels pointing to this instance
+            for ns_name in namespaces:
+                if namespaces[ns_name]["managed_by"] == "openshift-gitops":
+                    namespaces[ns_name]["managed_by"] = None
+            del argocd_instances["openshift-gitops"]
+
+# =============================================================================
+# ArgoCD Instance Lifecycle
+# =============================================================================
+
+action CreateArgoCD:
+    """Create a new ArgoCD instance in a namespace.
+    New instances start in Pending phase until reconciled to Available."""
+    any instance_name in ["team-a-argocd", "team-b-argocd"]:
+        any ns in ["team-a-ns", "team-b-ns"]:
+            if instance_name not in argocd_instances:
+                if ns not in namespaces:
+                    namespaces[ns] = {
+                        "managed_by": None,
+                        "has_resource_quota": False,
+                    }
+                argocd_instances[instance_name] = {
+                    "namespace": ns,
+                    "phase": "Pending",
+                }
+
+action ReconcileArgoCD:
+    """Operator reconciles an ArgoCD instance to Available."""
+    any instance_name in argocd_instances:
+        if argocd_instances[instance_name]["phase"] in ("Pending", "Degraded"):
+            argocd_instances[instance_name]["phase"] = "Available"
+
+action DeleteArgoCD:
+    """Delete an ArgoCD instance (not the default one).
+    Cleans up managed-by labels on namespaces."""
+    any instance_name in argocd_instances:
+        if instance_name != "openshift-gitops":
+            # Clear managed-by labels pointing to this instance
+            for ns_name in namespaces:
+                if namespaces[ns_name]["managed_by"] == instance_name:
+                    namespaces[ns_name]["managed_by"] = None
+            del argocd_instances[instance_name]
+
+# =============================================================================
+# Namespace Management
+# =============================================================================
+
+action LabelNamespaceForManagement:
+    """Label a namespace with argocd.argoproj.io/managed-by to grant
+    an ArgoCD instance permission to deploy into it."""
+    any ns_name in ["app-ns-1", "app-ns-2", "shared-ns"]:
+        any argocd_name in argocd_instances:
+            if ns_name not in namespaces:
+                namespaces[ns_name] = {
+                    "managed_by": None,
+                    "has_resource_quota": False,
+                }
+            namespaces[ns_name]["managed_by"] = argocd_name
+
+action SetNamespaceResourceQuota:
+    """Apply a ResourceQuota to a namespace."""
+    any ns_name in namespaces:
+        namespaces[ns_name]["has_resource_quota"] = True
+
+action RemoveNamespaceLabel:
+    """Remove the managed-by label from a namespace."""
+    any ns_name in namespaces:
+        if namespaces[ns_name]["managed_by"] is not None:
+            namespaces[ns_name]["managed_by"] = None
+
+# =============================================================================
+# Cluster Config Namespaces
+# =============================================================================
+
+action GrantClusterConfig:
+    """Grant cluster-config permissions to an ArgoCD instance's namespace."""
+    any argocd_name in argocd_instances:
+        ns = argocd_instances[argocd_name]["namespace"]
+        if ns not in operator_config["cluster_config_namespaces"]:
+            operator_config["cluster_config_namespaces"].append(ns)
+
+action RevokeClusterConfig:
+    """Revoke cluster-config permissions from an ArgoCD instance's namespace."""
+    any argocd_name in argocd_instances:
+        ns = argocd_instances[argocd_name]["namespace"]
+        if ns in operator_config["cluster_config_namespaces"]:
+            operator_config["cluster_config_namespaces"].remove(ns)
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion ValidArgoCDPhases:
+    """ArgoCD instance phase is always one of the known values."""
+    valid_phases = {"Pending", "Available", "Degraded"}
+    return all(
+        inst["phase"] in valid_phases
+        for inst in argocd_instances.values()
+    )
+
+always assertion ManagedByExistingInstance:
+    """If a namespace is labeled managed-by, that ArgoCD instance must exist."""
+    return all(
+        ns["managed_by"] is None or ns["managed_by"] in argocd_instances
+        for ns in namespaces.values()
+    )
+
+always assertion DefaultInstanceConsistency:
+    """If default instance is disabled, it should not exist."""
+    if operator_config["default_instance_disabled"]:
+        return "openshift-gitops" not in argocd_instances
+    return True

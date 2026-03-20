@@ -1,0 +1,324 @@
+# spec: argocd_instance.fizz
+#
+# Model of a single ArgoCD instance managed by the GitOps Operator.
+# This is a sub-model template — instantiated per ArgoCD instance.
+#
+# Receives read-only params from parent:
+#   - instance_name: name of this ArgoCD instance
+#   - namespace: namespace where this instance lives
+#
+# Covers:
+#   - Instance configuration (HA, SSO, RBAC, scaling, notifications, admin)
+#   - AppProject management (create, restrict sources/destinations, delete)
+#   - Application lifecycle (create, sync, health transitions, auto-sync)
+#
+# Can run standalone with [params] in spectral.toml for testing a single instance.
+
+# =============================================================================
+# State
+# =============================================================================
+
+# Instance configuration
+server_replicas = 1
+repo_replicas = 1
+ha_enabled = False
+sso_provider = None
+rbac_policy = "default"
+rbac_default_policy = "role:readonly"
+notifications_enabled = False
+admin_disabled = False
+
+# AppProjects: project_name -> {source_repos, destinations, description}
+app_projects = {}
+
+# Applications: app_name -> {project, repo_url, target_revision,
+#                             dest_namespace, sync_status, health_status,
+#                             sync_policy, auto_prune, self_heal,
+#                             operation_phase}
+applications = {}
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    server_replicas = 1
+    repo_replicas = 1
+    ha_enabled = False
+    sso_provider = None
+    rbac_policy = "default"
+    rbac_default_policy = "role:readonly"
+    notifications_enabled = False
+    admin_disabled = False
+    app_projects = {
+        "default": {
+            "source_repos": ["*"],
+            "destinations": ["*"],
+            "description": "Default project",
+        },
+    }
+    applications = {}
+
+# =============================================================================
+# Instance Configuration
+# =============================================================================
+
+action ConfigureHA:
+    """Enable or disable HA on this ArgoCD instance."""
+    any enabled in [True, False]:
+        ha_enabled = enabled
+
+action ScaleArgoCD:
+    """Scale server or repo-server replicas."""
+    any component in ["server_replicas", "repo_replicas"]:
+        any replicas in [1, 2, 3]:
+            if component == "server_replicas":
+                server_replicas = replicas
+            if component == "repo_replicas":
+                repo_replicas = replicas
+
+action ConfigureSSO:
+    """Configure SSO provider. Dex provides OpenShift OAuth integration.
+    Keycloak/RHSSO is an alternative. None disables SSO."""
+    any provider in [None, "dex", "keycloak"]:
+        sso_provider = provider
+
+action ConfigureRBAC:
+    """Set RBAC policy. Controls which users/groups can access applications."""
+    any policy in ["default", "restricted", "admin-only"]:
+        any default_role in ["role:readonly", "role:admin", ""]:
+            rbac_policy = policy
+            rbac_default_policy = default_role
+
+action ToggleNotifications:
+    """Enable or disable notifications."""
+    any enabled in [True, False]:
+        notifications_enabled = enabled
+
+action ToggleAdminUser:
+    """Enable or disable the built-in admin user."""
+    any disabled in [True, False]:
+        admin_disabled = disabled
+
+# =============================================================================
+# AppProject Management
+# =============================================================================
+
+action CreateAppProject:
+    """Create an AppProject. Projects provide logical grouping and access
+    control for applications."""
+    any project_name in ["team-project", "infra-project"]:
+        if project_name not in app_projects:
+            app_projects[project_name] = {
+                "source_repos": ["*"],
+                "destinations": ["*"],
+                "description": "",
+            }
+
+action RestrictProjectSources:
+    """Restrict which Git repos an AppProject's applications may use."""
+    any project_name in app_projects:
+        any repos in [["https://github.com/example/app.git"], ["https://github.com/example/app.git", "https://github.com/example/config.git"]]:
+            if project_name != "default":
+                app_projects[project_name]["source_repos"] = repos
+
+action RestrictProjectDestinations:
+    """Restrict which namespaces an AppProject's applications may deploy to."""
+    any project_name in app_projects:
+        any destinations in [["app-ns-1"], ["app-ns-1", "app-ns-2"]]:
+            if project_name != "default":
+                app_projects[project_name]["destinations"] = destinations
+
+action DeleteAppProject:
+    """Delete an AppProject. Cannot delete the default project.
+    Cannot delete a project that still has applications."""
+    any project_name in app_projects:
+        if project_name != "default":
+            has_apps = False
+            for app_name in applications:
+                if applications[app_name]["project"] == project_name:
+                    has_apps = True
+            if not has_apps:
+                del app_projects[project_name]
+
+# =============================================================================
+# Application Lifecycle
+# =============================================================================
+
+action CreateApplication:
+    """Create an Application. Must reference an existing AppProject."""
+    any app_name in ["frontend", "backend", "infra-config"]:
+        any project in ["default", "team-project"]:
+            any repo in ["https://github.com/example/app.git", "https://github.com/example/config.git"]:
+                any dest_ns in ["app-ns-1", "app-ns-2"]:
+                    if app_name not in applications:
+                        if project in app_projects:
+                            applications[app_name] = {
+                                "project": project,
+                                "repo_url": repo,
+                                "target_revision": "HEAD",
+                                "dest_namespace": dest_ns,
+                                "sync_status": "OutOfSync",
+                                "health_status": "Missing",
+                                "sync_policy": "manual",
+                                "auto_prune": False,
+                                "self_heal": False,
+                                "operation_phase": None,
+                            }
+
+action SyncApplication:
+    """Trigger a manual sync on an application."""
+    any app_name in applications:
+        if applications[app_name]["sync_status"] in ("OutOfSync", "Unknown"):
+            if applications[app_name]["operation_phase"] is None:
+                applications[app_name]["operation_phase"] = "Running"
+
+action SyncCompletes:
+    """A running sync operation completes successfully."""
+    any app_name in applications:
+        if applications[app_name]["operation_phase"] == "Running":
+            applications[app_name]["operation_phase"] = "Succeeded"
+            applications[app_name]["sync_status"] = "Synced"
+            applications[app_name]["health_status"] = "Progressing"
+
+action SyncFails:
+    """A running sync operation fails."""
+    any app_name in applications:
+        if applications[app_name]["operation_phase"] == "Running":
+            applications[app_name]["operation_phase"] = "Failed"
+            applications[app_name]["sync_status"] = "OutOfSync"
+
+action ApplicationBecomesHealthy:
+    """A synced application's resources become healthy."""
+    any app_name in applications:
+        if applications[app_name]["sync_status"] == "Synced":
+            if applications[app_name]["health_status"] == "Progressing":
+                applications[app_name]["health_status"] = "Healthy"
+                applications[app_name]["operation_phase"] = None
+
+action ApplicationDegrades:
+    """A healthy application degrades (pod crash, node failure, etc.)."""
+    any app_name in applications:
+        if applications[app_name]["health_status"] == "Healthy":
+            applications[app_name]["health_status"] = "Degraded"
+
+action GitPushDriftsApplication:
+    """A new Git commit makes a synced application out-of-sync."""
+    any app_name in applications:
+        if applications[app_name]["sync_status"] == "Synced":
+            applications[app_name]["sync_status"] = "OutOfSync"
+            applications[app_name]["operation_phase"] = None
+
+action EnableAutoSync:
+    """Enable automated sync policy on an application."""
+    any app_name in applications:
+        any prune in [True, False]:
+            any self_heal in [True, False]:
+                if applications[app_name]["sync_policy"] == "manual":
+                    applications[app_name]["sync_policy"] = "automated"
+                    applications[app_name]["auto_prune"] = prune
+                    applications[app_name]["self_heal"] = self_heal
+
+action DisableAutoSync:
+    """Disable automated sync, reverting to manual."""
+    any app_name in applications:
+        if applications[app_name]["sync_policy"] == "automated":
+            applications[app_name]["sync_policy"] = "manual"
+            applications[app_name]["auto_prune"] = False
+            applications[app_name]["self_heal"] = False
+
+action AutoSyncTriggered:
+    """Automated sync fires when application is OutOfSync."""
+    any app_name in applications:
+        if applications[app_name]["sync_policy"] == "automated":
+            if applications[app_name]["sync_status"] == "OutOfSync":
+                if applications[app_name]["operation_phase"] is None:
+                    applications[app_name]["operation_phase"] = "Running"
+
+action SelfHealTriggered:
+    """Self-heal re-syncs a degraded application automatically."""
+    any app_name in applications:
+        if applications[app_name]["sync_policy"] == "automated":
+            if applications[app_name]["self_heal"]:
+                if applications[app_name]["health_status"] == "Degraded":
+                    if applications[app_name]["operation_phase"] is None:
+                        applications[app_name]["operation_phase"] = "Running"
+                        applications[app_name]["sync_status"] = "OutOfSync"
+
+action DeleteApplication:
+    """Delete an application."""
+    any app_name in applications:
+        del applications[app_name]
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion ValidSyncStatuses:
+    """Application sync status is always a known value."""
+    valid = {"Synced", "OutOfSync", "Unknown"}
+    return all(
+        app["sync_status"] in valid
+        for app in applications.values()
+    )
+
+always assertion ValidHealthStatuses:
+    """Application health status is always a known value."""
+    valid = {"Healthy", "Progressing", "Degraded", "Suspended", "Missing", "Unknown"}
+    return all(
+        app["health_status"] in valid
+        for app in applications.values()
+    )
+
+always assertion ValidOperationPhases:
+    """Application operation phase is always None or a known value."""
+    valid = {None, "Running", "Succeeded", "Failed", "Error", "Terminating"}
+    return all(
+        app["operation_phase"] in valid
+        for app in applications.values()
+    )
+
+always assertion ValidSyncPolicies:
+    """Sync policy is manual or automated."""
+    valid = {"manual", "automated"}
+    return all(
+        app["sync_policy"] in valid
+        for app in applications.values()
+    )
+
+always assertion ApplicationReferencesExistingProject:
+    """Every application references an AppProject that exists."""
+    return all(
+        applications[app_name]["project"] in app_projects
+        for app_name in applications
+    )
+
+always assertion HealthyImpliesSynced:
+    """A healthy application should be Synced or recently drifted."""
+    return all(
+        app["health_status"] != "Healthy"
+        or app["sync_status"] in ("Synced", "OutOfSync")
+        for app in applications.values()
+    )
+
+always assertion NonNegativeReplicas:
+    """Server and repo replicas are always positive."""
+    return server_replicas > 0 and repo_replicas > 0
+
+always assertion PruneRequiresAutoSync:
+    """Auto-prune is only enabled when sync policy is automated."""
+    return all(
+        not app["auto_prune"] or app["sync_policy"] == "automated"
+        for app in applications.values()
+    )
+
+always assertion SelfHealRequiresAutoSync:
+    """Self-heal is only enabled when sync policy is automated."""
+    return all(
+        not app["self_heal"] or app["sync_policy"] == "automated"
+        for app in applications.values()
+    )
+
+always assertion DefaultProjectAlwaysExists:
+    """The 'default' AppProject always exists."""
+    return "default" in app_projects

@@ -1,9 +1,9 @@
 [project]
-spec = "gitops_operator.fizz"
+spec = "operator.fizz"
 description = "OpenShift GitOps Operator — cross-surface parity tests"
 
 [surfaces.cli]
-stubs = "stubs.py"
+stubs = "operator_stubs.py"
 binary = "oc"
 namespace = "openshift-gitops"
 timeout = 120
@@ -17,14 +17,26 @@ timeout = 120
 # login_server = "https://api.cluster.example.com:6443"
 # login_token = "sha256~..."
 
+# Sub-model: each ArgoCD instance follows argocd_instance.fizz
+[sub_models.argocd]
+spec = "argocd_instance.fizz"
+created_by = "CreateArgoCD"
+destroyed_by = "DeleteArgoCD"
+instance_var = "instance_name"
+ready_when = "argocd_instances[instance_name]['phase'] == 'Available'"
+params = {namespace = "ns"}
+
+[sub_models.argocd.surfaces.cli]
+stubs = "argocd_stubs.py"
+binary = "argocd"
+# server_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
+
 # Uncomment when API stubs are implemented:
-# [surfaces.api]
-# stubs = "api_stubs.py"
-# server = "https://api.cluster.example.com:6443"
-# timeout = 60
+# [sub_models.argocd.surfaces.api]
+# stubs = "argocd_api_stubs.py"
+# server_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
 
 # Uncomment when UI stubs are implemented:
-# [surfaces.ui]
-# stubs = "ui_stubs.py"
-# url = "https://console.cluster.example.com"
-# browser = "chromium"
+# [sub_models.argocd.surfaces.ui]
+# stubs = "argocd_ui_stubs.py"
+# url_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
