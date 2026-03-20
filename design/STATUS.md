@@ -6,12 +6,13 @@
 
 ## Overall Progress
 
-Phases 1–3 are complete. The checker uses concrete BFS simulation (not Z3),
-the driver provides `oc`/`kubectl` instrumentation with snapshot diffing and
-command logging, and the explorer integrates Hypothesis RuleBasedStateMachine
-with roundtrip-based smoke testing. Projects are configured via `spectral.toml`
-with per-surface stubs, config params, and optional login credentials.
-187 tests passing.
+Phases 1–3 are complete and **verified against a live cluster**. The checker
+uses concrete BFS simulation (not Z3), the driver provides `oc`/`kubectl`
+instrumentation with snapshot diffing and command logging, and the explorer
+integrates Hypothesis RuleBasedStateMachine with roundtrip-based smoke testing.
+Projects are configured via `spectral.toml` with per-surface stubs, config
+params, and optional login credentials. 187 unit tests passing; 16/16 smoke
+test roundtrips pass against a live OSD 4.14 cluster with GitOps operator v1.20.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
@@ -64,7 +65,7 @@ possible.
 | Module | Status | Description |
 |--------|--------|-------------|
 | `base.py` | Done | `Driver` protocol, `DriverRegistry`, `BoundAction`, `ObservedState`, `KubeConfig` with `from_surface_params()` factory, login credentials |
-| `kubectl.py` | Done | Async oc/kubectl wrapper: configurable binary, `oc login` (user/password or token), `CommandRecord` logging, apply, delete, patch, label, observe, wait_for |
+| `kubectl.py` | Done | Async oc/kubectl wrapper: configurable binary, `oc login` (user/password or token), `CommandRecord` logging, explicit `-n` override support, apply, delete, patch, label, observe, wait_for |
 | `decorators.py` | Done | `@action_impl(action_name, surface)` decorator for stub registration |
 | `loader.py` | Done | `load_stubs_module(path)`, `register_stubs(module, registry)` |
 | `snapshots.py` | Done | `SnapshotStore` with K8s-aware diffing (auto-ignores uid, resourceVersion, etc.) |
@@ -234,11 +235,25 @@ spectral/
 - **Configurable CLI binary**: `KubeConfig.binary` defaults to `oc`, supports `kubectl` or any compatible binary. Login credentials (user/password or token) configurable in spectral.toml.
 - **Command logging**: `CommandRecord` captures all CLI commands executed during a run. `--show-commands` flag prints them for debugging and auditability.
 - **Stub validation**: At load time, stub parameter names are checked against spec's `any` variable names. `--filter` controls which roundtrips run based on stub coverage.
+- **Explicit namespace override**: Stubs can pass `-n <ns>` in `driver.run()` args to override the driver's default namespace. `_build_command` skips its default `-n` when an explicit one is present. Essential for cross-namespace operations (e.g., creating ArgoCD instances in non-default namespaces).
+
+---
+
+## Live Cluster Verification
+
+Successfully ran 16/16 roundtrip smoke tests against a live OSD 4.14 cluster
+with OpenShift GitOps operator v1.20.0 (March 2026).
+
+**Results:**
+- 7 single-step roundtrips: ConfigureHA, ScaleArgoCD, ConfigureSSO, ConfigureRBAC, ToggleNotifications, ToggleAdminUser, CreateApplication — all PASS (~800ms each)
+- 9 multi-step roundtrips involving CreateArgoCD in non-default namespace — all PASS (including ~30s wait for ArgoCD availability on first creation)
+- 49 `oc` commands executed total across 16 roundtrips
+- Model-only steps (OperatorReconcile, DisableDefaultInstance, SetNamespaceResourceQuota) correctly skipped real execution while updating model state
 
 ---
 
 ## Next Steps
 
-1. **Live cluster testing** — Run smoke tests against a real OpenShift GitOps installation
-2. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
-3. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
+1. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
+2. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
+3. **More surfaces** — Add API and UI stubs for cross-surface parity testing
