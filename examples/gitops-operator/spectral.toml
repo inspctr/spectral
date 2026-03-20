@@ -1,5 +1,5 @@
 [project]
-spec = "../../tests/fixtures/sample_specs/gitops_operator.fizz"
+spec = "gitops_operator.fizz"
 description = "OpenShift GitOps Operator — cross-surface parity tests"
 
 [surfaces.cli]

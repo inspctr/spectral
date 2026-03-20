@@ -1,0 +1,589 @@
+# spec: gitops_operator.fizz
+#
+# Model of the OpenShift GitOps Operator (based on redhat-developer/gitops-operator).
+#
+# Covers:
+#   - ArgoCD instance lifecycle (create, configure, scale, delete)
+#   - AppProject management (create, configure source/dest restrictions)
+#   - Application sync lifecycle (create, sync, health transitions)
+#   - Namespace management (managed-by labels, resource quotas)
+#   - Operator reconciliation and configuration
+#
+# Sources:
+#   - OpenShift GitOps Usage Guide
+#     https://github.com/redhat-developer/gitops-operator/blob/master/docs/OpenShift%20GitOps%20Usage%20Guide.md
+#   - argoproj.io/ArgoCD CRD
+#   - argoproj.io/Application CRD
+
+# =============================================================================
+# State
+# =============================================================================
+
+# ArgoCD instances: name -> {namespace, phase, server_replicas, repo_replicas,
+#                             ha_enabled, sso_provider, rbac_policy,
+#                             rbac_default_policy, notifications_enabled,
+#                             admin_disabled}
+argocd_instances = {}
+
+# AppProjects: (argocd_name, project_name) -> {source_repos, destinations,
+#                                                description}
+app_projects = {}
+
+# Applications: (argocd_name, app_name) -> {project, repo_url, target_revision,
+#                                            dest_namespace, sync_status,
+#                                            health_status, sync_policy,
+#                                            auto_prune, self_heal,
+#                                            operation_phase}
+applications = {}
+
+# Namespaces: name -> {managed_by, has_resource_quota}
+namespaces = {}
+
+# Operator-level config
+operator_config = {
+    "default_instance_disabled": False,
+    "cluster_config_namespaces": [],
+}
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    argocd_instances = {}
+    app_projects = {}
+    applications = {}
+    namespaces = {
+        "openshift-gitops": {
+            "managed_by": None,
+            "has_resource_quota": False,
+        },
+    }
+    operator_config = {
+        "default_instance_disabled": False,
+        "cluster_config_namespaces": [],
+    }
+
+# =============================================================================
+# Operator Reconciliation
+# =============================================================================
+
+action OperatorReconcile:
+    """Operator creates default ArgoCD instance if not disabled.
+    The default instance gets Dex SSO pre-configured and a 'default'
+    AppProject is created automatically."""
+    if not operator_config["default_instance_disabled"]:
+        if "openshift-gitops" not in argocd_instances:
+            argocd_instances["openshift-gitops"] = {
+                "namespace": "openshift-gitops",
+                "phase": "Available",
+                "server_replicas": 1,
+                "repo_replicas": 1,
+                "ha_enabled": False,
+                "sso_provider": "dex",
+                "rbac_policy": "default",
+                "rbac_default_policy": "role:readonly",
+                "notifications_enabled": False,
+                "admin_disabled": False,
+            }
+            # Default project is auto-created with each ArgoCD instance
+            default_key = ("openshift-gitops", "default")
+            if default_key not in app_projects:
+                app_projects[default_key] = {
+                    "source_repos": ["*"],
+                    "destinations": ["*"],
+                    "description": "Default project",
+                }
+
+action DisableDefaultInstance:
+    """Operator admin disables the default ArgoCD instance via
+    DISABLE_DEFAULT_ARGOCD_INSTANCE=true in Subscription."""
+    if not operator_config["default_instance_disabled"]:
+        operator_config["default_instance_disabled"] = True
+        if "openshift-gitops" in argocd_instances:
+            # Remove apps belonging to this instance
+            app_keys_to_remove = [
+                k for k in applications
+                if k[0] == "openshift-gitops"
+            ]
+            for k in app_keys_to_remove:
+                del applications[k]
+            # Remove projects belonging to this instance
+            proj_keys_to_remove = [
+                k for k in app_projects
+                if k[0] == "openshift-gitops"
+            ]
+            for k in proj_keys_to_remove:
+                del app_projects[k]
+            # Clear managed-by labels pointing to this instance
+            for ns_name in namespaces:
+                if namespaces[ns_name]["managed_by"] == "openshift-gitops":
+                    namespaces[ns_name]["managed_by"] = None
+            del argocd_instances["openshift-gitops"]
+
+# =============================================================================
+# ArgoCD Instance Lifecycle
+# =============================================================================
+
+action CreateArgoCD:
+    """Create a new ArgoCD instance in a namespace.
+    New instances are namespace-scoped by default and start in Pending phase
+    until reconciled to Available."""
+    any instance_name in ["team-a-argocd", "team-b-argocd"]:
+        any ns in ["team-a-ns", "team-b-ns"]:
+            if instance_name not in argocd_instances:
+                if ns not in namespaces:
+                    namespaces[ns] = {
+                        "managed_by": None,
+                        "has_resource_quota": False,
+                    }
+                argocd_instances[instance_name] = {
+                    "namespace": ns,
+                    "phase": "Pending",
+                    "server_replicas": 1,
+                    "repo_replicas": 1,
+                    "ha_enabled": False,
+                    "sso_provider": None,
+                    "rbac_policy": "default",
+                    "rbac_default_policy": "role:readonly",
+                    "notifications_enabled": False,
+                    "admin_disabled": False,
+                }
+                # Default project is auto-created with each ArgoCD instance
+                default_key = (instance_name, "default")
+                if default_key not in app_projects:
+                    app_projects[default_key] = {
+                        "source_repos": ["*"],
+                        "destinations": ["*"],
+                        "description": "Default project",
+                    }
+
+action ReconcileArgoCD:
+    """Operator reconciles an ArgoCD instance to Available.
+    In reality this means all component pods (server, repo-server,
+    application-controller, redis, dex) are running and ready."""
+    any instance_name in argocd_instances:
+        if argocd_instances[instance_name]["phase"] in ("Pending", "Degraded"):
+            argocd_instances[instance_name]["phase"] = "Available"
+
+action ConfigureHA:
+    """Enable or disable HA on an ArgoCD instance.
+    HA adds redis sentinels and runs multiple replicas of stateless
+    components."""
+    any instance_name in argocd_instances:
+        any enabled in [True, False]:
+            if argocd_instances[instance_name]["phase"] == "Available":
+                argocd_instances[instance_name]["ha_enabled"] = enabled
+
+action ScaleArgoCD:
+    """Scale server or repo-server replicas."""
+    any instance_name in argocd_instances:
+        any component in ["server_replicas", "repo_replicas"]:
+            any replicas in [1, 2, 3]:
+                if argocd_instances[instance_name]["phase"] == "Available":
+                    argocd_instances[instance_name][component] = replicas
+
+action ConfigureSSO:
+    """Configure SSO provider on an ArgoCD instance.
+    Dex provides OpenShift OAuth integration. Keycloak/RHSSO is an
+    alternative. None disables SSO."""
+    any instance_name in argocd_instances:
+        any provider in [None, "dex", "keycloak"]:
+            if argocd_instances[instance_name]["phase"] == "Available":
+                argocd_instances[instance_name]["sso_provider"] = provider
+
+action ConfigureRBAC:
+    """Set RBAC policy on an ArgoCD instance.
+    Controls which users/groups can access applications."""
+    any instance_name in argocd_instances:
+        any policy in ["default", "restricted", "admin-only"]:
+            any default_role in ["role:readonly", "role:admin", ""]:
+                if argocd_instances[instance_name]["phase"] == "Available":
+                    argocd_instances[instance_name]["rbac_policy"] = policy
+                    argocd_instances[instance_name]["rbac_default_policy"] = default_role
+
+action ToggleNotifications:
+    """Enable or disable notifications on an ArgoCD instance.
+    Controlled via .spec.notifications.enabled in the ArgoCD CR."""
+    any instance_name in argocd_instances:
+        any enabled in [True, False]:
+            if argocd_instances[instance_name]["phase"] == "Available":
+                argocd_instances[instance_name]["notifications_enabled"] = enabled
+
+action ToggleAdminUser:
+    """Enable or disable the built-in admin user.
+    Controlled via .spec.disableAdmin in the ArgoCD CR."""
+    any instance_name in argocd_instances:
+        any disabled in [True, False]:
+            if argocd_instances[instance_name]["phase"] == "Available":
+                argocd_instances[instance_name]["admin_disabled"] = disabled
+
+action DeleteArgoCD:
+    """Delete an ArgoCD instance (not the default one).
+    Cascade-deletes all applications and projects owned by this instance
+    and cleans up managed-by labels on namespaces."""
+    any instance_name in argocd_instances:
+        if instance_name != "openshift-gitops":
+            # Cascade: delete all applications owned by this instance
+            app_keys_to_remove = [
+                k for k in applications
+                if k[0] == instance_name
+            ]
+            for k in app_keys_to_remove:
+                del applications[k]
+            # Cascade: delete all projects owned by this instance
+            proj_keys_to_remove = [
+                k for k in app_projects
+                if k[0] == instance_name
+            ]
+            for k in proj_keys_to_remove:
+                del app_projects[k]
+            # Clear managed-by labels pointing to this instance
+            for ns_name in namespaces:
+                if namespaces[ns_name]["managed_by"] == instance_name:
+                    namespaces[ns_name]["managed_by"] = None
+            del argocd_instances[instance_name]
+
+# =============================================================================
+# Namespace Management
+# =============================================================================
+
+action LabelNamespaceForManagement:
+    """Label a namespace with argocd.argoproj.io/managed-by to grant
+    an ArgoCD instance permission to deploy into it.
+    This creates role/rolebindings in the target namespace automatically."""
+    any ns_name in ["app-ns-1", "app-ns-2", "shared-ns"]:
+        any argocd_name in argocd_instances:
+            if ns_name not in namespaces:
+                namespaces[ns_name] = {
+                    "managed_by": None,
+                    "has_resource_quota": False,
+                }
+            # A namespace can only be managed by one ArgoCD instance
+            namespaces[ns_name]["managed_by"] = argocd_name
+
+action SetNamespaceResourceQuota:
+    """Apply a ResourceQuota to a namespace.
+    When present, ArgoCD component pods need explicit resource
+    requests/limits to schedule."""
+    any ns_name in namespaces:
+        namespaces[ns_name]["has_resource_quota"] = True
+
+action RemoveNamespaceLabel:
+    """Remove the managed-by label from a namespace.
+    Revokes the ArgoCD instance's permission to deploy into it."""
+    any ns_name in namespaces:
+        if namespaces[ns_name]["managed_by"] is not None:
+            namespaces[ns_name]["managed_by"] = None
+
+# =============================================================================
+# AppProject Management
+# =============================================================================
+
+action CreateAppProject:
+    """Create an AppProject in an ArgoCD instance.
+    Projects provide logical grouping and access control for applications.
+    Source repos and destinations restrict what an application in this
+    project can reference."""
+    any argocd_name in argocd_instances:
+        any project_name in ["team-project", "infra-project"]:
+            if argocd_instances[argocd_name]["phase"] == "Available":
+                key = (argocd_name, project_name)
+                if key not in app_projects:
+                    app_projects[key] = {
+                        "source_repos": ["*"],
+                        "destinations": ["*"],
+                        "description": "",
+                    }
+
+action RestrictProjectSources:
+    """Restrict which Git repos an AppProject's applications may use."""
+    any key in app_projects:
+        any repos in [["https://github.com/example/app.git"], ["https://github.com/example/app.git", "https://github.com/example/config.git"]]:
+            if key[1] != "default":
+                app_projects[key]["source_repos"] = repos
+
+action RestrictProjectDestinations:
+    """Restrict which namespaces an AppProject's applications may deploy to."""
+    any key in app_projects:
+        any destinations in [["app-ns-1"], ["app-ns-1", "app-ns-2"]]:
+            if key[1] != "default":
+                app_projects[key]["destinations"] = destinations
+
+action DeleteAppProject:
+    """Delete an AppProject. Cannot delete the default project.
+    Deleting a project that still has applications is an error in real
+    ArgoCD, but here we model it as a guard."""
+    any key in app_projects:
+        if key[1] != "default":
+            # Guard: no applications may reference this project
+            has_apps = False
+            for app_key in applications:
+                if app_key[0] == key[0]:
+                    if applications[app_key]["project"] == key[1]:
+                        has_apps = True
+            if not has_apps:
+                del app_projects[key]
+
+# =============================================================================
+# Application Lifecycle
+# =============================================================================
+
+action CreateApplication:
+    """Create an Application in an ArgoCD instance.
+    The application must reference an existing AppProject and an existing
+    ArgoCD instance that is Available."""
+    any argocd_name in argocd_instances:
+        any app_name in ["frontend", "backend", "infra-config"]:
+            any project in ["default", "team-project"]:
+                any repo in ["https://github.com/example/app.git", "https://github.com/example/config.git"]:
+                    any dest_ns in namespaces:
+                        if argocd_instances[argocd_name]["phase"] == "Available":
+                            key = (argocd_name, app_name)
+                            proj_key = (argocd_name, project)
+                            if key not in applications:
+                                if proj_key in app_projects:
+                                    applications[key] = {
+                                        "project": project,
+                                        "repo_url": repo,
+                                        "target_revision": "HEAD",
+                                        "dest_namespace": dest_ns,
+                                        "sync_status": "OutOfSync",
+                                        "health_status": "Missing",
+                                        "sync_policy": "manual",
+                                        "auto_prune": False,
+                                        "self_heal": False,
+                                        "operation_phase": None,
+                                    }
+
+action SyncApplication:
+    """Trigger a manual sync on an application.
+    Only possible when no sync is already running."""
+    any key in applications:
+        if applications[key]["sync_status"] in ("OutOfSync", "Unknown"):
+            if applications[key]["operation_phase"] is None:
+                applications[key]["operation_phase"] = "Running"
+
+action SyncCompletes:
+    """A running sync operation completes successfully.
+    Application transitions to Synced/Progressing."""
+    any key in applications:
+        if applications[key]["operation_phase"] == "Running":
+            applications[key]["operation_phase"] = "Succeeded"
+            applications[key]["sync_status"] = "Synced"
+            applications[key]["health_status"] = "Progressing"
+
+action SyncFails:
+    """A running sync operation fails.
+    Application stays OutOfSync, operation marked Failed."""
+    any key in applications:
+        if applications[key]["operation_phase"] == "Running":
+            applications[key]["operation_phase"] = "Failed"
+            applications[key]["sync_status"] = "OutOfSync"
+
+action ApplicationBecomesHealthy:
+    """A synced application's resources become healthy.
+    All pods running, services reachable, etc."""
+    any key in applications:
+        if applications[key]["sync_status"] == "Synced":
+            if applications[key]["health_status"] == "Progressing":
+                applications[key]["health_status"] = "Healthy"
+                applications[key]["operation_phase"] = None
+
+action ApplicationDegrades:
+    """A healthy application degrades (pod crash, node failure, etc.)."""
+    any key in applications:
+        if applications[key]["health_status"] == "Healthy":
+            applications[key]["health_status"] = "Degraded"
+
+action GitPushDriftsApplication:
+    """A new Git commit makes a synced application out-of-sync."""
+    any key in applications:
+        if applications[key]["sync_status"] == "Synced":
+            applications[key]["sync_status"] = "OutOfSync"
+            applications[key]["operation_phase"] = None
+
+action EnableAutoSync:
+    """Enable automated sync policy on an application.
+    Can optionally enable prune and self-heal."""
+    any key in applications:
+        any prune in [True, False]:
+            any self_heal in [True, False]:
+                if applications[key]["sync_policy"] == "manual":
+                    applications[key]["sync_policy"] = "automated"
+                    applications[key]["auto_prune"] = prune
+                    applications[key]["self_heal"] = self_heal
+
+action DisableAutoSync:
+    """Disable automated sync, reverting to manual."""
+    any key in applications:
+        if applications[key]["sync_policy"] == "automated":
+            applications[key]["sync_policy"] = "manual"
+            applications[key]["auto_prune"] = False
+            applications[key]["self_heal"] = False
+
+action AutoSyncTriggered:
+    """Automated sync fires when application is OutOfSync with auto-sync
+    enabled. If self-heal is on, also triggers on Degraded health."""
+    any key in applications:
+        if applications[key]["sync_policy"] == "automated":
+            if applications[key]["sync_status"] == "OutOfSync":
+                if applications[key]["operation_phase"] is None:
+                    applications[key]["operation_phase"] = "Running"
+
+action SelfHealTriggered:
+    """Self-heal re-syncs a degraded application automatically.
+    Only fires when self_heal is enabled on the sync policy."""
+    any key in applications:
+        if applications[key]["sync_policy"] == "automated":
+            if applications[key]["self_heal"]:
+                if applications[key]["health_status"] == "Degraded":
+                    if applications[key]["operation_phase"] is None:
+                        applications[key]["operation_phase"] = "Running"
+                        applications[key]["sync_status"] = "OutOfSync"
+
+action DeleteApplication:
+    """Delete an application.
+    In real ArgoCD with the resources-finalizer, this also cleans up
+    deployed resources (unless cascade=orphan)."""
+    any key in applications:
+        del applications[key]
+
+# =============================================================================
+# Cluster Config Namespaces
+# =============================================================================
+
+action GrantClusterConfig:
+    """Grant cluster-config permissions to an ArgoCD instance's namespace
+    via ARGOCD_CLUSTER_CONFIG_NAMESPACES. This extends the instance's
+    permissions to manage cluster-scoped resources like operators,
+    user management, and RBAC."""
+    any argocd_name in argocd_instances:
+        ns = argocd_instances[argocd_name]["namespace"]
+        if ns not in operator_config["cluster_config_namespaces"]:
+            operator_config["cluster_config_namespaces"].append(ns)
+
+action RevokeClusterConfig:
+    """Revoke cluster-config permissions from an ArgoCD instance's namespace."""
+    any argocd_name in argocd_instances:
+        ns = argocd_instances[argocd_name]["namespace"]
+        if ns in operator_config["cluster_config_namespaces"]:
+            operator_config["cluster_config_namespaces"].remove(ns)
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion ValidArgoCDPhases:
+    """ArgoCD instance phase is always one of the known values."""
+    valid_phases = {"Pending", "Available", "Degraded"}
+    return all(
+        inst["phase"] in valid_phases
+        for inst in argocd_instances.values()
+    )
+
+always assertion ValidSyncStatuses:
+    """Application sync status is always a known value."""
+    valid = {"Synced", "OutOfSync", "Unknown"}
+    return all(
+        app["sync_status"] in valid
+        for app in applications.values()
+    )
+
+always assertion ValidHealthStatuses:
+    """Application health status is always a known value."""
+    valid = {"Healthy", "Progressing", "Degraded", "Suspended", "Missing", "Unknown"}
+    return all(
+        app["health_status"] in valid
+        for app in applications.values()
+    )
+
+always assertion ValidOperationPhases:
+    """Application operation phase is always None or a known value."""
+    valid = {None, "Running", "Succeeded", "Failed", "Error", "Terminating"}
+    return all(
+        app["operation_phase"] in valid
+        for app in applications.values()
+    )
+
+always assertion ValidSyncPolicies:
+    """Sync policy is manual or automated."""
+    valid = {"manual", "automated"}
+    return all(
+        app["sync_policy"] in valid
+        for app in applications.values()
+    )
+
+always assertion ApplicationBelongsToLiveInstance:
+    """Every application belongs to an ArgoCD instance that exists."""
+    return all(
+        argocd_name in argocd_instances
+        for argocd_name, app_name in applications
+    )
+
+always assertion ApplicationReferencesExistingProject:
+    """Every application references an AppProject that exists in the
+    same ArgoCD instance."""
+    return all(
+        (key[0], applications[key]["project"]) in app_projects
+        for key in applications
+    )
+
+always assertion ManagedByExistingInstance:
+    """If a namespace is labeled managed-by, that ArgoCD instance must exist."""
+    return all(
+        ns["managed_by"] is None or ns["managed_by"] in argocd_instances
+        for ns in namespaces.values()
+    )
+
+always assertion NoSyncWithoutInstance:
+    """Cannot have a running sync on an app whose ArgoCD instance is
+    not Available."""
+    return all(
+        applications[key]["operation_phase"] != "Running"
+        or argocd_instances[key[0]]["phase"] == "Available"
+        for key in applications
+    )
+
+always assertion HealthyImpliesSynced:
+    """An application with Healthy health status should be Synced
+    (or recently drifted to OutOfSync)."""
+    return all(
+        app["health_status"] != "Healthy"
+        or app["sync_status"] in ("Synced", "OutOfSync")
+        for app in applications.values()
+    )
+
+always assertion DefaultInstanceConsistency:
+    """If default instance is disabled, it should not exist."""
+    if operator_config["default_instance_disabled"]:
+        return "openshift-gitops" not in argocd_instances
+    return True
+
+always assertion NonNegativeReplicas:
+    """Server and repo replicas are always positive."""
+    return all(
+        inst["server_replicas"] > 0 and inst["repo_replicas"] > 0
+        for inst in argocd_instances.values()
+    )
+
+always assertion PruneRequiresAutoSync:
+    """Auto-prune is only enabled when sync policy is automated."""
+    return all(
+        not app["auto_prune"] or app["sync_policy"] == "automated"
+        for app in applications.values()
+    )
+
+always assertion SelfHealRequiresAutoSync:
+    """Self-heal is only enabled when sync policy is automated."""
+    return all(
+        not app["self_heal"] or app["sync_policy"] == "automated"
+        for app in applications.values()
+    )
+
+always assertion DefaultProjectAlwaysExists:
+    """Every ArgoCD instance has a 'default' AppProject."""
+    return all(
+        (name, "default") in app_projects
+        for name in argocd_instances
+    )
