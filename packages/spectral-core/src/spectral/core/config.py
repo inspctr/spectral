@@ -12,3 +12,4 @@ class CheckerConfig:
     bound: int = 20
     timeout_seconds: int = 60
     verbose: bool = False
+    unique_pool_size: int = 3

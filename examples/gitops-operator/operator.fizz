@@ -76,8 +76,8 @@ action DisableDefaultInstance:
 action CreateArgoCD:
     """Create a new ArgoCD instance in a namespace.
     New instances start in Pending phase until reconciled to Available."""
-    any instance_name in ["team-a-argocd", "team-b-argocd"]:
-        any ns in ["team-a-ns", "team-b-ns"]:
+    any instance_name in unique("argocd"):
+        any ns in unique("ns"):
             if instance_name not in argocd_instances:
                 if ns not in namespaces:
                     namespaces[ns] = {
@@ -113,7 +113,7 @@ action DeleteArgoCD:
 action LabelNamespaceForManagement:
     """Label a namespace with argocd.argoproj.io/managed-by to grant
     an ArgoCD instance permission to deploy into it."""
-    any ns_name in ["app-ns-1", "app-ns-2", "shared-ns"]:
+    any ns_name in unique("app-ns"):
         any argocd_name in argocd_instances:
             if ns_name not in namespaces:
                 namespaces[ns_name] = {

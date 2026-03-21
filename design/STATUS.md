@@ -1,6 +1,6 @@
 # Spectral — Project Status
 
-**Last updated:** 2026-03-21
+**Last updated:** 2026-03-22
 
 ---
 
@@ -16,9 +16,11 @@ hierarchical model composition — parameterized sub-model templates (e.g.,
 ArgoCD instances) are flattened into the parent state machine with
 instance-scoped preconditions and invariants. **Observation system** enables
 verifying real system state matches the model after actions, with configurable
-timeouts for eventually-consistent systems. 216 unit tests passing; live
-cluster endurance run (7+ hours, 500 examples × 15 steps) completed
-successfully against OSD 4.14 with GitOps operator v1.20.
+timeouts for eventually-consistent systems. **Unbounded name generation** via
+`unique()` domains enables Hypothesis to explore beyond fixed name pools while
+BFS uses configurable finite substitution for sanity checking. 229 unit tests
+passing; live cluster smoke tests and exploration verified against OSD 4.14
+with GitOps operator v1.20.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
@@ -40,24 +42,24 @@ All interchange types implemented as dataclasses and enums. Zero dependencies.
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `types.py` | Done | `FizzSpec`, `ActionDef`, `NondetChoice`, `InvariantDef`, `InitBlock`, `RoleDef`, `ActionStub`, `Surface`, `Parameter`, `ObserveClause` |
+| `types.py` | Done | `FizzSpec`, `ActionDef`, `NondetChoice` (with `is_unique`/`unique_prefix`), `InvariantDef`, `InitBlock`, `RoleDef`, `ActionStub`, `Surface`, `Parameter`, `ObserveClause` |
 | `results.py` | Done | `VerificationResult`, `CounterexampleTrace`, `TraceStep`, `ActionResult`, `ReproStep`, `DiscrepancyReport` |
-| `config.py` | Done | `CheckerConfig` |
+| `config.py` | Done | `CheckerConfig` (with `unique_pool_size`) |
 | `project.py` | Done | `ProjectConfig`, `SurfaceConfig`, `SubModelConfig` — loads `spectral.toml` project config including sub-model definitions |
 
 ### spectral-checker (Model Checking)
 
-**Status: Complete — concrete BFS simulation**
+**Status: Complete — concrete BFS simulation with unique() pool substitution**
 
 Chose concrete simulation over Z3 to reach live testing faster. The `.fizz`
 language subset is AST-validated to keep future transpilation (TLA+/Quint/Alloy)
-possible.
+possible. `unique()` domains are substituted with finite pools during BFS.
 
 | Module | Status | Description |
 |--------|--------|-------------|
 | `parser.py` | Done | FizzBee-dialect parser: block identification, state var extraction, `any` binding peeling, guard extraction, `observable:` block parsing, `observe ... within ...` clause extraction |
-| `validator.py` | Done | AST-based transpilable Python subset validator. Rejects imports, lambdas, f-strings, arbitrary calls, try/except, async |
-| `simulator.py` | Done | Concrete BFS state explorer with `exec()`-based action evaluation, cartesian nondet enumeration, invariant checking |
+| `validator.py` | Done | AST-based transpilable Python subset validator. Rejects imports, lambdas, f-strings, arbitrary calls, try/except, async. Allows `unique()` |
+| `simulator.py` | Done | Concrete BFS state explorer with `exec()`-based action evaluation, cartesian nondet enumeration, invariant checking. `unique()` domains substituted with `prefix-0`, `prefix-1`, ... pools (configurable size) |
 | `roundtrips.py` | Done | BFS-based minimal cycle finder in state graphs (for CRUD-style smoke test loops) |
 | `bounded.py` | Done | Bounded k-step invariant checking (delegates to Simulator) |
 | `reachability.py` | Done | Action reachability analysis (delegates to Simulator) |
@@ -79,13 +81,13 @@ possible.
 
 ### spectral-explorer (Property-Based Testing)
 
-**Status: Complete — Hypothesis state machine + roundtrip smoke tests + sub-model support + observation**
+**Status: Complete — Hypothesis state machine + roundtrip smoke tests + sub-model support + observation + unique() strategies**
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses, comparing observed state against model with configurable timeouts |
+| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses. Resets unique counters per test run |
 | `model.py` | Done | Model state tracker with sub-model support: `ModelState` (initialize, apply_action, check_invariants, notify_sub_models, check_all_invariants), `SubModelInstance` (per-instance state with param injection), `SubModelManager` (instance lifecycle, ready_when gating, param_mapping, cross-instance invariant checking) |
-| `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains |
+| `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains. `unique()` → counter-based strategy producing `prefix-0`, `prefix-1`, etc. Thread-safe counters reset per test run |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
 | `validation.py` | Done | Stub parameter validation against spec, roundtrip classification (full/partial/model_only), roundtrip filtering by executability |
 | `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Loads sub-models from spectral.toml. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands`, `--model-only` |
@@ -95,6 +97,46 @@ possible.
 **Status: Scaffolded only (Phase 4)**
 
 Placeholder CLI that exits with "not yet implemented".
+
+---
+
+## Unbounded Name Generation (`unique()`)
+
+The `unique()` domain enables models to generate arbitrary fresh identifiers
+instead of choosing from fixed name pools. This removes artificial bounds on
+state space exploration.
+
+**Fizz syntax:**
+```fizz
+action CreateArgoCD:
+    any instance_name in unique("argocd"):
+        any ns in unique("ns"):
+            if instance_name not in argocd_instances:
+                ...
+
+action CreateApplication:
+    any app_name in unique("app"):
+        any project in app_projects:        # dynamic domain — existing projects
+            any dest_ns in unique("dest-ns"):
+                ...
+```
+
+**Dual behavior:**
+- **BFS (model checking)**: Substitutes a finite pool of synthetic names
+  (`argocd-0`, `argocd-1`, `argocd-2`). Pool size configurable via
+  `CheckerConfig.unique_pool_size` (default 3). Sufficient for invariant
+  checking, reachability analysis, and deadlock detection.
+- **Hypothesis (exploration)**: Counter-based strategy produces fresh names
+  monotonically (`argocd-0`, `argocd-1`, ..., `argocd-N`). No upper bound —
+  Hypothesis naturally limits via step count. Counters reset per test run.
+
+**Design rationale:**
+- Names in ArgoCD/K8s are opaque identifiers — the specific value doesn't
+  affect system behavior
+- Fixed pools (`["team-a", "team-b"]`) artificially limit state space to 2–3
+  instances, missing multi-instance interaction bugs
+- `unique()` lets Hypothesis explore 5, 10, 15+ instances per run
+- BFS remains useful as a spec sanity check with bounded substitution
 
 ---
 
@@ -242,23 +284,23 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 ## Test Suite
 
-216 tests, all passing.
+229 tests, all passing.
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
-| `tests/unit/test_core/test_types.py` | 5 | Core type construction |
+| `tests/unit/test_core/test_types.py` | 7 | Core type construction, `NondetChoice.is_unique` |
 | `tests/unit/test_core/test_project.py` | 13 | ProjectConfig loading: surfaces, sub-models, params |
 | `tests/unit/test_checker/test_parser.py` | 34 | Parser: blocks, guards, nondets, roles, fixtures, observables |
 | `tests/unit/test_checker/test_validator.py` | 36 | Subset validator: allowed/rejected constructs |
-| `tests/unit/test_checker/test_simulator.py` | 18 | Simulator: counter, k8s_operator, gitops_operator, violations, reachability, deadlock |
+| `tests/unit/test_checker/test_simulator.py` | 21 | Simulator: counter, k8s_operator, gitops_operator, violations, reachability, deadlock, unique() pools |
 | `tests/unit/test_driver/test_base.py` | 10 | Registry, bound actions, config |
 | `tests/unit/test_driver/test_decorators.py` | 4 | `@action_impl` decorator metadata |
 | `tests/unit/test_driver/test_kubectl.py` | 22 | Kubectl driver: command building, binary config, login, mocked subprocess |
 | `tests/unit/test_driver/test_loader.py` | 6 | Stubs loading from temp files |
 | `tests/unit/test_driver/test_snapshots.py` | 12 | Snapshot capture, compare, K8s field ignoring |
-| `tests/unit/test_explorer/test_strategies.py` | 6 | Static/dynamic domain splitting |
+| `tests/unit/test_explorer/test_strategies.py` | 12 | Static/dynamic domain splitting, unique() counter strategy |
 | `tests/unit/test_explorer/test_model.py` | 18 | Model state, sub-model instances, sub-model managers, lifecycle notifications |
-| `tests/unit/test_explorer/test_builder.py` | 8 | Hypothesis state machine runs, violation detection, observation pass/fail/skip |
+| `tests/unit/test_explorer/test_builder.py` | 12 | Hypothesis state machine runs, violation detection, observation pass/fail/skip, unique() unbounded growth |
 | `tests/unit/test_explorer/test_roundtrips.py` | 9 | Roundtrip extraction from counter and gitops specs |
 | `tests/unit/test_explorer/test_validation.py` | 15 | Stub validation, roundtrip classification, filtering |
 
@@ -277,7 +319,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 | Directory | Description |
 |-----------|-------------|
-| `examples/gitops-operator/` | Split model: `operator.fizz` (13 actions, 3 invariants) + `argocd_instance.fizz` (22 actions, 10 invariants, 6 observables, 5 observe clauses). Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs + 1 observer). Sub-model composition wired end-to-end via CLI. |
+| `examples/gitops-operator/` | Split model: `operator.fizz` (10 actions, 3 invariants, `unique()` names) + `argocd_instance.fizz` (49 actions, 16 invariants, 6 observables, 5 observe clauses, `unique()` names). Covers: instance config (HA, SSO, RBAC, scaling, notifications, admin), sync windows (allow/deny with manual override), sync options (ServerSideApply, Replace, CreateNamespace, PruneLast, FailOnSharedResource), resource hooks (PreSync/PostSync/SyncFail), ApplicationSets (template-based app generation), health transitions (Healthy, Progressing, Degraded, Suspended), orphaned resources, cascade/non-cascade deletion, multi-source apps, tracking strategies. Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs + 1 observer). Sub-model composition wired end-to-end via CLI. |
 
 ---
 
@@ -312,10 +354,10 @@ spectral/
 │   ├── spectral-driver/        # oc/kubectl instrumentation — complete
 │   └── spectral-explorer/      # Hypothesis state machine + sub-models + observation — complete
 ├── tests/
-│   ├── unit/test_core/         # 18 tests
-│   ├── unit/test_checker/      # 88 tests
+│   ├── unit/test_core/         # 20 tests
+│   ├── unit/test_checker/      # 91 tests
 │   ├── unit/test_driver/       # 54 tests
-│   ├── unit/test_explorer/     # 56 tests
+│   ├── unit/test_explorer/     # 66 tests
 │   ├── integration/            # Empty
 │   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator
 └── examples/gitops-operator/   # Split model: operator.fizz + argocd_instance.fizz + stubs + observer
@@ -328,6 +370,7 @@ spectral/
 - **Concrete simulation over Z3**: Prioritized reaching live tests fast. Z3 encoding can be added later.
 - **Transpilable Python subset**: AST-validated `.fizz` bodies reject imports, lambdas, arbitrary calls, etc. Keeps TLA+/Quint/Alloy transpilation open.
 - **Static vs dynamic nondets**: `any x in [1,2,3]` becomes a Hypothesis strategy; `any name in items` is resolved from model state at runtime via `random.choice()`.
+- **`unique()` domains**: `any name in unique("prefix")` generates unbounded fresh identifiers. BFS substitutes a finite pool (configurable size, default 3) for sanity checking. Hypothesis uses a counter-based strategy for unbounded exploration. Opaque identifiers (names, namespaces) use `unique()`; enum-like values (policies, booleans, providers) stay as fixed lists.
 - **Roundtrip extraction**: BFS finds minimal cycles (e.g., Create→Delete) in the state graph for stub smoke tests, avoiding full exploration.
 - **Guards as `precondition()` + `assume()`**: AST analysis splits guards — state-only guards become `@precondition` (Hypothesis skips the rule entirely before generating inputs), choice-dependent guards use `assume()`. This solved a critical `filter_too_much` issue with complex models (33 actions).
 - **Parameterized sub-model templates**: Sub-models are `.fizz` files describing one instance. The framework instantiates them per parent lifecycle action, with unidirectional data flow (parent → child via param_mapping), `ready_when` gating, and action flattening into the parent Hypothesis state machine.
@@ -348,18 +391,20 @@ spectral/
 Successfully ran against a live OSD 4.14 cluster with OpenShift GitOps
 operator v1.20.0 (March 2026).
 
-**Smoke tests (split stubs):**
-- 13 passed, 0 failed, 7 model-only skipped (20 roundtrips, 62 `oc` commands)
+**Smoke tests (split stubs, unique() names):**
+- 13 passed, 0 failed, 7 model-only skipped (20 roundtrips, 63 `oc` commands)
+- Names generated: `argocd-0`, `argocd-1`, `ns-0`, `app-ns-0`
 - Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs)
 
-**Hypothesis exploration:**
-- Composed explore: 5x3 with live stubs — passes (~34s)
-- Endurance run: 500 examples × 15 steps — ran 7+ hours with zero failures
+**Hypothesis exploration (unique() names):**
+- Live: 5×5 with stubs — passes (~126s)
+- Names generated: `argocd-0` through `argocd-5`, `ns-0` through `ns-5`
+- Endurance run (previous): 500 examples × 15 steps — ran 7+ hours with zero failures
 - Auto-login on Unauthorized kept session alive throughout
 
 **Model-only exploration:**
-- 50 examples × 10 steps — passes (~6.7s)
-- Composed model: operator.fizz (13 actions) + argocd_instance.fizz (22 actions) = 35 rules
+- 50 examples × 10 steps — passes (~17s)
+- Composed model: operator.fizz (10 actions) + argocd_instance.fizz (49 actions) = 59 rules
 
 ---
 
@@ -368,3 +413,4 @@ operator v1.20.0 (March 2026).
 1. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
 2. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
 3. **More surfaces** — Add API and UI stubs for cross-surface parity testing
+4. **More stubs** — Add stubs for new ArgoCD model features (sync windows, sync options, hooks, ApplicationSets)

@@ -139,6 +139,56 @@ always assertion ValidStatus:
         assert result.wasSuccessful()
 
 
+class TestBuilderUniqueDomains:
+    """Test that unique() domains produce distinct names in exploration."""
+
+    def test_unique_creates_multiple_items(self) -> None:
+        parser = FizzParser()
+        source = """\
+action Init:
+    items = {}
+
+action Create:
+    any name in unique("item"):
+        if name not in items:
+            items[name] = True
+
+action Delete:
+    any name in items:
+        del items[name]
+
+always assertion Valid:
+    return True
+"""
+        spec = parser.parse(source)
+        registry = DriverRegistry()
+        machine_cls = build_state_machine(spec, registry)
+        result = _run_machine(machine_cls, max_examples=50, steps=10)
+        assert result.wasSuccessful()
+
+    def test_unique_unbounded_growth(self) -> None:
+        """With unique(), the item count can exceed any fixed pool size."""
+        parser = FizzParser()
+        source = """\
+action Init:
+    items = {}
+
+action Create:
+    any name in unique("item"):
+        if name not in items:
+            items[name] = True
+
+always assertion AtMostThree:
+    return len(items) <= 3
+"""
+        spec = parser.parse(source)
+        registry = DriverRegistry()
+        machine_cls = build_state_machine(spec, registry)
+        # With enough steps, unique() should generate >3 distinct names
+        result = _run_machine(machine_cls, max_examples=100, steps=10)
+        assert not result.wasSuccessful()
+
+
 class TestBuilderObservation:
     """Test that observe clauses trigger observer stubs and detect mismatches."""
 

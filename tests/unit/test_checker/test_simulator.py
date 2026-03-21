@@ -285,6 +285,76 @@ always assertion NotTen:
         assert not result.verification.valid
 
 
+class TestSimulatorUniqueDomains:
+    """Test simulation with unique() domains."""
+
+    def setup_method(self) -> None:
+        self.parser = FizzParser()
+
+    def test_unique_domain_substitutes_pool(self) -> None:
+        source = """\
+action Init:
+    items = {}
+
+action AddItem:
+    any name in unique("item"):
+        if name not in items:
+            items[name] = True
+
+always assertion NotEmpty:
+    return True
+"""
+        spec = self.parser.parse(source)
+        sim = Simulator(CheckerConfig(bound=4, unique_pool_size=3))
+        result = sim.simulate(spec)
+        assert result.verification.valid
+        # Should fire AddItem with pool names
+        assert "AddItem" in result.actions_fired
+
+    def test_unique_pool_size_configurable(self) -> None:
+        source = """\
+action Init:
+    items = {}
+
+action AddItem:
+    any name in unique("item"):
+        if name not in items:
+            items[name] = True
+
+always assertion AtMostTwo:
+    return len(items) <= 2
+"""
+        spec = self.parser.parse(source)
+        # Pool=2 → max 2 items → invariant holds
+        sim2 = Simulator(CheckerConfig(bound=5, unique_pool_size=2))
+        result2 = sim2.simulate(spec)
+        assert result2.verification.valid
+
+        # Pool=3 → can reach 3 items → violates invariant
+        sim3 = Simulator(CheckerConfig(bound=5, unique_pool_size=3))
+        result3 = sim3.simulate(spec)
+        assert not result3.verification.valid
+        assert result3.verification.counterexamples[0].violated_invariant == "AtMostTwo"
+
+    def test_unique_prefix_in_pool_names(self) -> None:
+        source = """\
+action Init:
+    items = {}
+
+action AddItem:
+    any name in unique("app"):
+        if name not in items:
+            items[name] = True
+
+always assertion HasPrefix:
+    return all(k.startswith("app-") for k in items)
+"""
+        spec = self.parser.parse(source)
+        sim = Simulator(CheckerConfig(bound=3, unique_pool_size=3))
+        result = sim.simulate(spec)
+        assert result.verification.valid
+
+
 class TestSimulatorGitOpsOperator:
     """Test simulation of the GitOps operator spec."""
 

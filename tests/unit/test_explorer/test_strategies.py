@@ -3,7 +3,13 @@
 from hypothesis import given, settings
 
 from spectral.core.types import NondetChoice
-from spectral.explorer.strategies import nondet_to_strategy, nondets_to_strategies
+from spectral.explorer.strategies import (
+    nondet_to_strategy,
+    nondets_to_strategies,
+    _reset_unique_counters,
+    _next_unique,
+    is_static_domain,
+)
 
 
 class TestNondetToStrategy:
@@ -78,5 +84,54 @@ class TestNondetToStrategy:
         ]
         static, dynamic = nondets_to_strategies(nondets)
         assert "name" in static
+        assert len(dynamic) == 1
+        assert dynamic[0].variable == "item"
+
+
+class TestUniqueStrategy:
+    def test_unique_is_static(self) -> None:
+        nd = NondetChoice(variable="app_name", domain_expr='unique("app")')
+        assert is_static_domain(nd)
+
+    def test_unique_counter_produces_distinct_names(self) -> None:
+        _reset_unique_counters()
+        names = [_next_unique("app") for _ in range(5)]
+        assert names == ["app-0", "app-1", "app-2", "app-3", "app-4"]
+        assert len(set(names)) == 5
+
+    def test_unique_counter_no_prefix(self) -> None:
+        _reset_unique_counters()
+        names = [_next_unique("") for _ in range(3)]
+        assert names == ["u0", "u1", "u2"]
+
+    def test_unique_counter_reset(self) -> None:
+        _reset_unique_counters()
+        assert _next_unique("x") == "x-0"
+        assert _next_unique("x") == "x-1"
+        _reset_unique_counters()
+        assert _next_unique("x") == "x-0"
+
+    def test_unique_strategy_generates_prefixed_names(self) -> None:
+        _reset_unique_counters()
+        nd = NondetChoice(variable="app_name", domain_expr='unique("app")')
+        st = nondet_to_strategy(nd)
+        values = set()
+
+        @given(val=st)
+        @settings(max_examples=10)
+        def check(val: str) -> None:
+            assert val.startswith("app-")
+            values.add(val)
+
+        check()
+        assert len(values) > 0
+
+    def test_unique_in_nondets_to_strategies(self) -> None:
+        nondets = [
+            NondetChoice(variable="app_name", domain_expr='unique("app")'),
+            NondetChoice(variable="item", domain_expr="items"),
+        ]
+        static, dynamic = nondets_to_strategies(nondets)
+        assert "app_name" in static
         assert len(dynamic) == 1
         assert dynamic[0].variable == "item"

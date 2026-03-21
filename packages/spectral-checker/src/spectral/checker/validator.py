@@ -38,6 +38,7 @@ ALLOWED_BUILTINS = frozenset({
     "all", "any", "len", "range", "set", "list", "dict", "tuple",
     "sorted", "min", "max", "abs", "int", "float", "bool", "str",
     "enumerate", "zip", "reversed", "sum",
+    "unique",
 })
 
 # Methods allowed on collection objects

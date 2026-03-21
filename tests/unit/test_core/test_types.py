@@ -44,6 +44,20 @@ def test_nondet_choice() -> None:
     nd = NondetChoice(variable="x", domain_expr='["a", "b", "c"]')
     assert nd.variable == "x"
     assert nd.domain_expr == '["a", "b", "c"]'
+    assert not nd.is_unique
+    assert nd.unique_prefix is None
+
+
+def test_nondet_choice_unique() -> None:
+    nd = NondetChoice(variable="app_name", domain_expr='unique("app")')
+    assert nd.is_unique
+    assert nd.unique_prefix == "app"
+
+
+def test_nondet_choice_unique_no_prefix() -> None:
+    nd = NondetChoice(variable="name", domain_expr="unique()")
+    assert nd.is_unique
+    assert nd.unique_prefix == ""
 
 
 def test_verification_result_valid() -> None:

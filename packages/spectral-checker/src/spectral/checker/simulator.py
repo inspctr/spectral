@@ -218,6 +218,8 @@ class Simulator:
 
         Each `any x in expr` is evaluated in the current state context
         to get its domain, then we take the cartesian product of all domains.
+
+        For `unique()` domains, substitutes a finite pool of synthetic names.
         """
         if not nondets:
             return [{}]
@@ -225,11 +227,16 @@ class Simulator:
         domains: list[list[Any]] = []
         names: list[str] = []
         for nd in nondets:
-            domain = eval(nd.domain_expr, {"__builtins__": __builtins__}, dict(state))
-            try:
-                domain_list = list(domain)
-            except TypeError:
-                domain_list = [domain]
+            if nd.is_unique:
+                prefix = nd.unique_prefix or nd.variable
+                pool_size = self.config.unique_pool_size
+                domain_list = [f"{prefix}-{i}" for i in range(pool_size)]
+            else:
+                domain = eval(nd.domain_expr, {"__builtins__": __builtins__}, dict(state))
+                try:
+                    domain_list = list(domain)
+                except TypeError:
+                    domain_list = [domain]
             domains.append(domain_list)
             names.append(nd.variable)
 

@@ -58,7 +58,7 @@ def _get_event_loop() -> asyncio.AbstractEventLoop:
         return loop
 from spectral.driver.base import DriverRegistry
 from spectral.explorer.model import ModelState, SubModelManager
-from spectral.explorer.strategies import is_static_domain, nondets_to_strategies
+from spectral.explorer.strategies import is_static_domain, nondets_to_strategies, _reset_unique_counters
 
 
 @dataclass
@@ -212,6 +212,7 @@ def build_state_machine(
     # --- Initialize ---
 
     def spectral_init(self: Any) -> None:
+        _reset_unique_counters()
         self._model = ModelState(spec)
         self._model.initialize()
         self._registry = registry

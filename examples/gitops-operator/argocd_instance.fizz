@@ -9,10 +9,13 @@
 #
 # Covers:
 #   - Instance configuration (HA, SSO, RBAC, scaling, notifications, admin)
-#   - AppProject management (create, restrict sources/destinations, delete)
+#   - AppProject management (create, restrict sources/destinations, sync windows, delete)
 #   - Application lifecycle (create, sync, health transitions, auto-sync)
-#
-# Can run standalone with [params] in spectral.toml for testing a single instance.
+#   - Sync options (ServerSideApply, Replace, CreateNamespace, PruneLast)
+#   - Resource hooks (PreSync, PostSync, SyncFail)
+#   - ApplicationSets (template-based app generation)
+#   - Orphaned resource monitoring
+#   - Cascade vs non-cascade deletion
 
 # =============================================================================
 # State
@@ -40,14 +43,25 @@ observable:
     admin_disabled
     sso_provider
 
-# AppProjects: project_name -> {source_repos, destinations, description}
+# AppProjects: project_name -> {source_repos, destinations, description,
+#                                 allow_window, deny_window,
+#                                 orphaned_resources_warn}
+#   allow_window / deny_window: None or {active, manual_sync}
 app_projects = {}
 
 # Applications: app_name -> {project, repo_url, target_revision,
 #                             dest_namespace, sync_status, health_status,
 #                             sync_policy, auto_prune, self_heal,
-#                             operation_phase}
+#                             operation_phase, sync_options,
+#                             has_presync_hook, has_postsync_hook,
+#                             has_syncfail_hook, hook_status,
+#                             sources_count, tracking_method,
+#                             managed_resources_count}
 applications = {}
+
+# ApplicationSets: appset_name -> {project, template_app_name, generator_type,
+#                                    generated_apps, sync_policy}
+app_sets = {}
 
 # =============================================================================
 # Init
@@ -67,9 +81,13 @@ action Init:
             "source_repos": ["*"],
             "destinations": ["*"],
             "description": "Default project",
+            "allow_window": None,
+            "deny_window": None,
+            "orphaned_resources_warn": False,
         },
     }
     applications = {}
+    app_sets = {}
 
 # =============================================================================
 # Instance Configuration
@@ -124,12 +142,15 @@ action ToggleAdminUser:
 action CreateAppProject:
     """Create an AppProject. Projects provide logical grouping and access
     control for applications."""
-    any project_name in ["team-project", "infra-project"]:
+    any project_name in unique("project"):
         if project_name not in app_projects:
             app_projects[project_name] = {
                 "source_repos": ["*"],
                 "destinations": ["*"],
                 "description": "",
+                "allow_window": None,
+                "deny_window": None,
+                "orphaned_resources_warn": False,
             }
 
 action RestrictProjectSources:
@@ -148,26 +169,110 @@ action RestrictProjectDestinations:
 
 action DeleteAppProject:
     """Delete an AppProject. Cannot delete the default project.
-    Cannot delete a project that still has applications."""
+    Cannot delete a project that still has applications or app sets."""
     any project_name in app_projects:
         if project_name != "default":
             has_apps = False
             for app_name in applications:
                 if applications[app_name]["project"] == project_name:
                     has_apps = True
+            for appset_name in app_sets:
+                if app_sets[appset_name]["project"] == project_name:
+                    has_apps = True
             if not has_apps:
                 del app_projects[project_name]
+
+# =============================================================================
+# Sync Windows (project-level)
+# =============================================================================
+
+action AddAllowWindow:
+    """Add an allow sync window to a project. Allow windows permit syncs
+    only during active periods."""
+    any project_name in app_projects:
+        any manual_sync in [True, False]:
+            if project_name != "default":
+                if app_projects[project_name]["allow_window"] is None:
+                    app_projects[project_name]["allow_window"] = {
+                        "active": False,
+                        "manual_sync": manual_sync,
+                    }
+
+action AddDenyWindow:
+    """Add a deny sync window to a project. Deny windows block syncs
+    and override allow windows."""
+    any project_name in app_projects:
+        any manual_sync in [True, False]:
+            if project_name != "default":
+                if app_projects[project_name]["deny_window"] is None:
+                    app_projects[project_name]["deny_window"] = {
+                        "active": False,
+                        "manual_sync": manual_sync,
+                    }
+
+action ActivateAllowWindow:
+    """Simulate an allow sync window becoming active (cron fires)."""
+    any project_name in app_projects:
+        if app_projects[project_name]["allow_window"] is not None:
+            if not app_projects[project_name]["allow_window"]["active"]:
+                app_projects[project_name]["allow_window"]["active"] = True
+
+action DeactivateAllowWindow:
+    """Allow sync window expires."""
+    any project_name in app_projects:
+        if app_projects[project_name]["allow_window"] is not None:
+            if app_projects[project_name]["allow_window"]["active"]:
+                app_projects[project_name]["allow_window"]["active"] = False
+
+action ActivateDenyWindow:
+    """Simulate a deny sync window becoming active (maintenance window)."""
+    any project_name in app_projects:
+        if app_projects[project_name]["deny_window"] is not None:
+            if not app_projects[project_name]["deny_window"]["active"]:
+                app_projects[project_name]["deny_window"]["active"] = True
+
+action DeactivateDenyWindow:
+    """Deny sync window expires."""
+    any project_name in app_projects:
+        if app_projects[project_name]["deny_window"] is not None:
+            if app_projects[project_name]["deny_window"]["active"]:
+                app_projects[project_name]["deny_window"]["active"] = False
+
+action RemoveAllowWindow:
+    """Remove the allow sync window from a project."""
+    any project_name in app_projects:
+        if app_projects[project_name]["allow_window"] is not None:
+            app_projects[project_name]["allow_window"] = None
+
+action RemoveDenyWindow:
+    """Remove the deny sync window from a project."""
+    any project_name in app_projects:
+        if app_projects[project_name]["deny_window"] is not None:
+            app_projects[project_name]["deny_window"] = None
+
+# =============================================================================
+# Orphaned Resources (project-level)
+# =============================================================================
+
+action ToggleOrphanedResourceMonitoring:
+    """Enable or disable orphaned resource warning on a project.
+    Orphaned resources are those in a namespace managed by ArgoCD
+    but not tracked by any application."""
+    any project_name in app_projects:
+        any enabled in [True, False]:
+            app_projects[project_name]["orphaned_resources_warn"] = enabled
 
 # =============================================================================
 # Application Lifecycle
 # =============================================================================
 
 action CreateApplication:
-    """Create an Application. Must reference an existing AppProject."""
-    any app_name in ["frontend", "backend", "infra-config"]:
-        any project in ["default", "team-project"]:
+    """Create an Application. Must reference an existing AppProject.
+    Applications start OutOfSync with Missing health."""
+    any app_name in unique("app"):
+        any project in app_projects:
             any repo in ["https://github.com/example/app.git", "https://github.com/example/config.git"]:
-                any dest_ns in ["app-ns-1", "app-ns-2"]:
+                any dest_ns in unique("dest-ns"):
                     if app_name not in applications:
                         if project in app_projects:
                             applications[app_name] = {
@@ -181,29 +286,220 @@ action CreateApplication:
                                 "auto_prune": False,
                                 "self_heal": False,
                                 "operation_phase": None,
+                                "sync_options": {
+                                    "server_side_apply": False,
+                                    "create_namespace": False,
+                                    "replace": False,
+                                    "prune_last": False,
+                                    "fail_on_shared_resource": False,
+                                },
+                                "has_presync_hook": False,
+                                "has_postsync_hook": False,
+                                "has_syncfail_hook": False,
+                                "hook_status": None,
+                                "sources_count": 1,
+                                "tracking_method": "annotation",
+                                "managed_resources_count": 0,
                             }
 
+action CreateMultiSourceApplication:
+    """Create an Application with multiple sources. Multi-source apps
+    pull manifests from multiple repositories."""
+    any app_name in unique("multi-app"):
+        any project in app_projects:
+            any dest_ns in unique("dest-ns"):
+                if app_name not in applications:
+                    if project in app_projects:
+                        applications[app_name] = {
+                            "project": project,
+                            "repo_url": "https://github.com/example/app.git",
+                            "target_revision": "HEAD",
+                            "dest_namespace": dest_ns,
+                            "sync_status": "OutOfSync",
+                            "health_status": "Missing",
+                            "sync_policy": "manual",
+                            "auto_prune": False,
+                            "self_heal": False,
+                            "operation_phase": None,
+                            "sync_options": {
+                                "server_side_apply": False,
+                                "create_namespace": False,
+                                "replace": False,
+                                "prune_last": False,
+                                "fail_on_shared_resource": False,
+                            },
+                            "has_presync_hook": False,
+                            "has_postsync_hook": False,
+                            "has_syncfail_hook": False,
+                            "hook_status": None,
+                            "sources_count": 2,
+                            "tracking_method": "annotation",
+                            "managed_resources_count": 0,
+                        }
+
+# =============================================================================
+# Sync Options
+# =============================================================================
+
+action SetSyncOptions:
+    """Configure sync options on an application.
+    Replace and ServerSideApply are mutually exclusive strategies."""
+    any app_name in applications:
+        any option in ["server_side_apply", "create_namespace", "replace", "prune_last", "fail_on_shared_resource"]:
+            any value in [True, False]:
+                # Enforce mutual exclusivity of Replace and ServerSideApply
+                if option == "replace" and value:
+                    if not applications[app_name]["sync_options"]["server_side_apply"]:
+                        applications[app_name]["sync_options"][option] = value
+                elif option == "server_side_apply" and value:
+                    if not applications[app_name]["sync_options"]["replace"]:
+                        applications[app_name]["sync_options"][option] = value
+                else:
+                    applications[app_name]["sync_options"][option] = value
+
+# =============================================================================
+# Resource Hooks
+# =============================================================================
+
+action AddResourceHook:
+    """Add a resource hook to an application's manifests.
+    PreSync hooks run before sync. PostSync hooks run after successful sync.
+    SyncFail hooks run when sync fails."""
+    any app_name in applications:
+        any hook_type in ["presync", "postsync", "syncfail"]:
+            if hook_type == "presync":
+                applications[app_name]["has_presync_hook"] = True
+            if hook_type == "postsync":
+                applications[app_name]["has_postsync_hook"] = True
+            if hook_type == "syncfail":
+                applications[app_name]["has_syncfail_hook"] = True
+
+action RemoveResourceHook:
+    """Remove a resource hook from an application."""
+    any app_name in applications:
+        any hook_type in ["presync", "postsync", "syncfail"]:
+            if hook_type == "presync":
+                applications[app_name]["has_presync_hook"] = False
+            if hook_type == "postsync":
+                applications[app_name]["has_postsync_hook"] = False
+            if hook_type == "syncfail":
+                applications[app_name]["has_syncfail_hook"] = False
+
+# =============================================================================
+# Tracking Strategy
+# =============================================================================
+
+action SetTrackingMethod:
+    """Set resource tracking method. Annotation tracking (default) uses
+    app.kubernetes.io/instance annotation. Label tracking uses labels.
+    Annotation+label uses both."""
+    any app_name in applications:
+        any method in ["annotation", "label", "annotation+label"]:
+            applications[app_name]["tracking_method"] = method
+
+# =============================================================================
+# Sync Operations
+# =============================================================================
+
 action SyncApplication:
-    """Trigger a manual sync on an application."""
+    """Trigger a manual sync on an application. Blocked by active deny
+    sync windows unless manual_sync override is set."""
     any app_name in applications:
         if applications[app_name]["sync_status"] in ("OutOfSync", "Unknown"):
             if applications[app_name]["operation_phase"] is None:
-                applications[app_name]["operation_phase"] = "Running"
+                project = applications[app_name]["project"]
+                deny_w = app_projects[project]["deny_window"]
+                denied = deny_w is not None and deny_w["active"] and not deny_w["manual_sync"]
+                if not denied:
+                    applications[app_name]["operation_phase"] = "Running"
+                    applications[app_name]["hook_status"] = None
+                    if applications[app_name]["has_presync_hook"]:
+                        applications[app_name]["hook_status"] = "PreSyncRunning"
+
+action SyncWithDenyOverride:
+    """Manual sync that overrides deny window when manual_sync is enabled.
+    Only fires when there IS an active deny window with manual_sync=True."""
+    any app_name in applications:
+        if applications[app_name]["sync_status"] in ("OutOfSync", "Unknown"):
+            if applications[app_name]["operation_phase"] is None:
+                project = applications[app_name]["project"]
+                deny_w = app_projects[project]["deny_window"]
+                if deny_w is not None and deny_w["active"] and deny_w["manual_sync"]:
+                    applications[app_name]["operation_phase"] = "Running"
+                    applications[app_name]["hook_status"] = None
+
+action PreSyncHookCompletes:
+    """PreSync hook finishes successfully, sync proceeds to main phase."""
+    any app_name in applications:
+        if applications[app_name]["hook_status"] == "PreSyncRunning":
+            applications[app_name]["hook_status"] = "PreSyncSucceeded"
+
+action PreSyncHookFails:
+    """PreSync hook fails, blocking the sync operation."""
+    any app_name in applications:
+        if applications[app_name]["hook_status"] == "PreSyncRunning":
+            applications[app_name]["operation_phase"] = "Failed"
+            applications[app_name]["hook_status"] = "PreSyncFailed"
+            # SyncFail hooks trigger
+            if applications[app_name]["has_syncfail_hook"]:
+                applications[app_name]["hook_status"] = "SyncFailRunning"
 
 action SyncCompletes:
     """A running sync operation completes successfully."""
     any app_name in applications:
         if applications[app_name]["operation_phase"] == "Running":
+            # PreSync must have succeeded (or not exist)
+            hook_ok = applications[app_name]["hook_status"] in (None, "PreSyncSucceeded")
+            if hook_ok:
+                applications[app_name]["sync_status"] = "Synced"
+                applications[app_name]["health_status"] = "Progressing"
+                applications[app_name]["managed_resources_count"] = applications[app_name]["managed_resources_count"] + 1
+                # PostSync hooks run
+                if applications[app_name]["has_postsync_hook"]:
+                    applications[app_name]["hook_status"] = "PostSyncRunning"
+                    applications[app_name]["operation_phase"] = "Running"
+                else:
+                    applications[app_name]["operation_phase"] = "Succeeded"
+                    applications[app_name]["hook_status"] = None
+
+action PostSyncHookCompletes:
+    """PostSync hook finishes, completing the sync cycle."""
+    any app_name in applications:
+        if applications[app_name]["hook_status"] == "PostSyncRunning":
             applications[app_name]["operation_phase"] = "Succeeded"
-            applications[app_name]["sync_status"] = "Synced"
-            applications[app_name]["health_status"] = "Progressing"
+            applications[app_name]["hook_status"] = None
+
+action PostSyncHookFails:
+    """PostSync hook fails. The sync itself succeeded but the post-processing
+    failed — operation is marked Failed."""
+    any app_name in applications:
+        if applications[app_name]["hook_status"] == "PostSyncRunning":
+            applications[app_name]["operation_phase"] = "Failed"
+            applications[app_name]["hook_status"] = "PostSyncFailed"
 
 action SyncFails:
     """A running sync operation fails."""
     any app_name in applications:
         if applications[app_name]["operation_phase"] == "Running":
-            applications[app_name]["operation_phase"] = "Failed"
-            applications[app_name]["sync_status"] = "OutOfSync"
+            hook_ok = applications[app_name]["hook_status"] in (None, "PreSyncSucceeded")
+            if hook_ok:
+                applications[app_name]["operation_phase"] = "Failed"
+                applications[app_name]["sync_status"] = "OutOfSync"
+                # SyncFail hooks trigger
+                if applications[app_name]["has_syncfail_hook"]:
+                    applications[app_name]["hook_status"] = "SyncFailRunning"
+                else:
+                    applications[app_name]["hook_status"] = None
+
+action SyncFailHookCompletes:
+    """SyncFail hook finishes (informational, does not change operation phase)."""
+    any app_name in applications:
+        if applications[app_name]["hook_status"] == "SyncFailRunning":
+            applications[app_name]["hook_status"] = None
+
+# =============================================================================
+# Health Transitions
+# =============================================================================
 
 action ApplicationBecomesHealthy:
     """A synced application's resources become healthy."""
@@ -219,12 +515,29 @@ action ApplicationDegrades:
         if applications[app_name]["health_status"] == "Healthy":
             applications[app_name]["health_status"] = "Degraded"
 
+action ApplicationSuspended:
+    """An application enters suspended state (e.g. scaled to zero,
+    CronJob suspended, or manually paused)."""
+    any app_name in applications:
+        if applications[app_name]["health_status"] in ("Healthy", "Progressing"):
+            applications[app_name]["health_status"] = "Suspended"
+
+action ApplicationResumed:
+    """A suspended application resumes (scaled back up, unpaused)."""
+    any app_name in applications:
+        if applications[app_name]["health_status"] == "Suspended":
+            applications[app_name]["health_status"] = "Progressing"
+
 action GitPushDriftsApplication:
     """A new Git commit makes a synced application out-of-sync."""
     any app_name in applications:
         if applications[app_name]["sync_status"] == "Synced":
             applications[app_name]["sync_status"] = "OutOfSync"
             applications[app_name]["operation_phase"] = None
+
+# =============================================================================
+# Auto-Sync
+# =============================================================================
 
 action EnableAutoSync:
     """Enable automated sync policy on an application."""
@@ -245,12 +558,21 @@ action DisableAutoSync:
             applications[app_name]["self_heal"] = False
 
 action AutoSyncTriggered:
-    """Automated sync fires when application is OutOfSync."""
+    """Automated sync fires when application is OutOfSync.
+    Blocked by active deny windows (no manual override for auto-sync).
+    Also blocked when an allow window exists but is not active."""
     any app_name in applications:
         if applications[app_name]["sync_policy"] == "automated":
             if applications[app_name]["sync_status"] == "OutOfSync":
                 if applications[app_name]["operation_phase"] is None:
-                    applications[app_name]["operation_phase"] = "Running"
+                    project = applications[app_name]["project"]
+                    deny_w = app_projects[project]["deny_window"]
+                    allow_w = app_projects[project]["allow_window"]
+                    denied = deny_w is not None and deny_w["active"]
+                    allowed = allow_w is None or allow_w["active"]
+                    if not denied and allowed:
+                        applications[app_name]["operation_phase"] = "Running"
+                        applications[app_name]["hook_status"] = None
 
 action SelfHealTriggered:
     """Self-heal re-syncs a degraded application automatically."""
@@ -262,10 +584,106 @@ action SelfHealTriggered:
                         applications[app_name]["operation_phase"] = "Running"
                         applications[app_name]["sync_status"] = "OutOfSync"
 
+# =============================================================================
+# Application Deletion
+# =============================================================================
+
 action DeleteApplication:
-    """Delete an application."""
+    """Delete an application with cascade (default). Deletes the application
+    AND its managed Kubernetes resources.
+    Cannot delete apps managed by an ApplicationSet."""
     any app_name in applications:
-        del applications[app_name]
+        is_managed = False
+        for appset_name in app_sets:
+            if app_name in app_sets[appset_name]["generated_apps"]:
+                is_managed = True
+        if not is_managed:
+            del applications[app_name]
+
+action DeleteApplicationNonCascade:
+    """Delete an application WITHOUT cascade. The Application CR is removed
+    but managed Kubernetes resources are orphaned in the cluster.
+    Cannot delete apps managed by an ApplicationSet."""
+    any app_name in applications:
+        is_managed = False
+        for appset_name in app_sets:
+            if app_name in app_sets[appset_name]["generated_apps"]:
+                is_managed = True
+        if not is_managed:
+            del applications[app_name]
+
+# =============================================================================
+# ApplicationSets
+# =============================================================================
+
+action CreateApplicationSet:
+    """Create an ApplicationSet that generates applications from a template.
+    The generator type determines how many apps are created."""
+    any appset_name in unique("appset"):
+        any project in app_projects:
+            any generator in ["list", "cluster", "git"]:
+                if appset_name not in app_sets:
+                    if project in app_projects:
+                        app_sets[appset_name] = {
+                            "project": project,
+                            "template_app_name": appset_name,
+                            "generator_type": generator,
+                            "generated_apps": [],
+                            "sync_policy": "manual",
+                        }
+
+action ApplicationSetGeneratesApp:
+    """An ApplicationSet generates a new application from its template.
+    Generated apps are managed by the ApplicationSet."""
+    any appset_name in app_sets:
+        any suffix in ["-dev", "-staging", "-prod"]:
+            generated_name = appset_name + suffix
+            if generated_name not in applications:
+                project = app_sets[appset_name]["project"]
+                if project in app_projects:
+                    applications[generated_name] = {
+                        "project": project,
+                        "repo_url": "https://github.com/example/app.git",
+                        "target_revision": "HEAD",
+                        "dest_namespace": "app-ns-1",
+                        "sync_status": "OutOfSync",
+                        "health_status": "Missing",
+                        "sync_policy": "manual",
+                        "auto_prune": False,
+                        "self_heal": False,
+                        "operation_phase": None,
+                        "sync_options": {
+                            "server_side_apply": False,
+                            "create_namespace": False,
+                            "replace": False,
+                            "prune_last": False,
+                            "fail_on_shared_resource": False,
+                        },
+                        "has_presync_hook": False,
+                        "has_postsync_hook": False,
+                        "has_syncfail_hook": False,
+                        "hook_status": None,
+                        "sources_count": 1,
+                        "tracking_method": "annotation",
+                        "managed_resources_count": 0,
+                    }
+                    app_sets[appset_name]["generated_apps"].append(generated_name)
+
+action DeleteApplicationSet:
+    """Delete an ApplicationSet. All generated applications are also deleted
+    (cascade behavior)."""
+    any appset_name in app_sets:
+        for gen_app in app_sets[appset_name]["generated_apps"]:
+            if gen_app in applications:
+                del applications[gen_app]
+        del app_sets[appset_name]
+
+action SetApplicationSetSyncPolicy:
+    """Set sync policy on an ApplicationSet (controls whether generated apps
+    auto-sync when the template changes)."""
+    any appset_name in app_sets:
+        any policy in ["manual", "automated"]:
+            app_sets[appset_name]["sync_policy"] = policy
 
 # =============================================================================
 # Invariants
@@ -339,3 +757,54 @@ always assertion SelfHealRequiresAutoSync:
 always assertion DefaultProjectAlwaysExists:
     """The 'default' AppProject always exists."""
     return "default" in app_projects
+
+always assertion ValidHookStatuses:
+    """Hook status is always None or a known value."""
+    valid = {None, "PreSyncRunning", "PreSyncSucceeded", "PreSyncFailed",
+             "PostSyncRunning", "PostSyncFailed", "SyncFailRunning"}
+    return all(
+        app["hook_status"] in valid
+        for app in applications.values()
+    )
+
+always assertion ValidTrackingMethods:
+    """Tracking method is always a known value."""
+    valid = {"annotation", "label", "annotation+label"}
+    return all(
+        app["tracking_method"] in valid
+        for app in applications.values()
+    )
+
+always assertion AppSetReferencesExistingProject:
+    """Every ApplicationSet references an AppProject that exists."""
+    return all(
+        app_sets[name]["project"] in app_projects
+        for name in app_sets
+    )
+
+always assertion AppSetGeneratedAppsExist:
+    """Every app listed in an ApplicationSet's generated_apps should exist."""
+    return all(
+        gen_app in applications
+        for name in app_sets
+        for gen_app in app_sets[name]["generated_apps"]
+    )
+
+always assertion ReplaceAndServerSideApplyExclusive:
+    """Replace and ServerSideApply cannot both be enabled — they are
+    mutually exclusive sync strategies."""
+    return all(
+        not (app["sync_options"]["replace"] and app["sync_options"]["server_side_apply"])
+        for app in applications.values()
+    )
+
+always assertion SyncWindowConsistency:
+    """Sync windows are either None or have valid structure."""
+    for p in app_projects.values():
+        if p["allow_window"] is not None:
+            if "active" not in p["allow_window"]:
+                return False
+        if p["deny_window"] is not None:
+            if "active" not in p["deny_window"]:
+                return False
+    return True

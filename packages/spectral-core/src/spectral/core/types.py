@@ -21,6 +21,27 @@ class NondetChoice:
     variable: str
     domain_expr: str
 
+    @property
+    def is_unique(self) -> bool:
+        """True if this domain is a unique() generator."""
+        return self.domain_expr.startswith("unique(")
+
+    @property
+    def unique_prefix(self) -> str | None:
+        """Extract prefix from unique("prefix") or return None."""
+        if not self.is_unique:
+            return None
+        expr = self.domain_expr
+        # unique() → no prefix
+        if expr == "unique()":
+            return ""
+        # unique("prefix") or unique('prefix')
+        inner = expr[7:-1].strip()
+        if (inner.startswith('"') and inner.endswith('"')) or \
+           (inner.startswith("'") and inner.endswith("'")):
+            return inner[1:-1]
+        return ""
+
 
 @dataclass
 class Parameter:
