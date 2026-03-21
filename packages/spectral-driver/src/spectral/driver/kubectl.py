@@ -140,11 +140,31 @@ class KubectlDriver:
         """Run a CLI command and return structured result.
 
         This is the core method — all other methods delegate here.
+        Automatically retries once on Unauthorized errors if login
+        credentials are configured.
 
         Args:
             *args: Subcommand and arguments (e.g. "get", "pods", "-o", "json").
             stdin: Optional string to pass as stdin (e.g. for `apply -f -`).
         """
+        result = await self._run_once(*args, stdin=stdin)
+
+        # Auto-retry on Unauthorized if login credentials are available
+        if (
+            not result.success
+            and result.error
+            and "Unauthorized" in result.error
+            and self.config.login_server
+            and args[:1] != ("login",)  # Don't retry login itself
+        ):
+            login_result = await self.login()
+            if login_result.success:
+                result = await self._run_once(*args, stdin=stdin)
+
+        return result
+
+    async def _run_once(self, *args: str, stdin: str | None = None) -> ActionResult:
+        """Execute a single CLI command without retry logic."""
         cmd = self._build_command(*args)
         start = time.monotonic()
 

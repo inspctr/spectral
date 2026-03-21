@@ -21,6 +21,8 @@ import click
 from rich.console import Console
 from rich.table import Table
 
+import asyncio
+
 from spectral.checker.parser import FizzParser
 from spectral.checker.roundtrips import find_roundtrips
 from spectral.core.project import ProjectConfig
@@ -271,6 +273,10 @@ def smoke(
 
     console.print(f"  {len(registered)} action binding(s) registered")
 
+    # Pre-flight: verify cluster connectivity
+    if registered and not dry_run:
+        _preflight_check(registry)
+
     # Validate stubs against spec (include sub-model specs and injected params)
     if not no_validate and registered:
         extra_specs = [sm.spec for sm in sub_models]
@@ -386,6 +392,10 @@ def explore(
     if not registered:
         console.print("[yellow]No stubs loaded — running model-only exploration.[/yellow]")
 
+    # Pre-flight: verify cluster connectivity
+    if registered:
+        _preflight_check(registry)
+
     if sub_models:
         console.print(f"  Sub-models: {', '.join(sm.name for sm in sub_models)}")
 
@@ -491,6 +501,23 @@ def _resolve_project_or_args(
         return spec, registry, None, []
     else:
         raise click.UsageError("Provide a project directory or --spec path.")
+
+
+def _preflight_check(registry: DriverRegistry) -> None:
+    """Run setup() on all registered drivers to verify connectivity.
+
+    Logs in if credentials are configured, then verifies the CLI binary
+    can reach the cluster. Exits with an error if any driver fails.
+    """
+    loop = asyncio.get_event_loop()
+    for surface, driver in registry._drivers.items():
+        if hasattr(driver, "setup"):
+            try:
+                loop.run_until_complete(driver.setup())
+                console.print(f"  [green]connected[/green] ({surface.value})")
+            except Exception as e:
+                console.print(f"  [red]connection failed ({surface.value}): {e}[/red]")
+                raise SystemExit(1)
 
 
 def _print_roundtrip_plan(

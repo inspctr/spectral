@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import random
 from dataclasses import dataclass
 from typing import Any
@@ -429,7 +430,12 @@ def _execute_stubs(
     surfaces: list[Surface] | None,
     machine: Any,
 ) -> None:
-    """Execute action stubs through the driver registry."""
+    """Execute action stubs through the driver registry.
+
+    Filters kwargs to only include parameters the stub actually accepts,
+    so sub-model instance params (e.g. namespace) don't cause TypeErrors
+    when passed to stubs that don't declare them.
+    """
     available = registry.surfaces_for(action_name)
     if not available:
         return
@@ -439,8 +445,21 @@ def _execute_stubs(
         if surface not in available:
             continue
         bound = registry.get(action_name, surface)
+
+        # Filter kwargs to match stub signature
+        sig = inspect.signature(bound.impl)
+        accepted = set(sig.parameters.keys()) - {"self", "driver"}
+        has_var_keyword = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+        if has_var_keyword:
+            filtered = kwargs
+        else:
+            filtered = {k: v for k, v in kwargs.items() if k in accepted}
+
         result = asyncio.get_event_loop().run_until_complete(
-            bound(**kwargs)
+            bound(**filtered)
         )
         if not result.success:
             raise AssertionError(
