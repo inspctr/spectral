@@ -28,6 +28,18 @@ rbac_default_policy = "role:readonly"
 notifications_enabled = False
 admin_disabled = False
 
+# =============================================================================
+# Observable — state vars that can be verified against the real system
+# =============================================================================
+
+observable:
+    ha_enabled
+    server_replicas
+    repo_replicas
+    notifications_enabled
+    admin_disabled
+    sso_provider
+
 # AppProjects: project_name -> {source_repos, destinations, description}
 app_projects = {}
 
@@ -67,6 +79,7 @@ action ConfigureHA:
     """Enable or disable HA on this ArgoCD instance."""
     any enabled in [True, False]:
         ha_enabled = enabled
+        observe ha_enabled within 30s
 
 action ScaleArgoCD:
     """Scale server or repo-server replicas."""
@@ -76,12 +89,14 @@ action ScaleArgoCD:
                 server_replicas = replicas
             if component == "repo_replicas":
                 repo_replicas = replicas
+            observe server_replicas, repo_replicas within 30s
 
 action ConfigureSSO:
     """Configure SSO provider. Dex provides OpenShift OAuth integration.
     Keycloak/RHSSO is an alternative. None disables SSO."""
     any provider in [None, "dex", "keycloak"]:
         sso_provider = provider
+        observe sso_provider within 30s
 
 action ConfigureRBAC:
     """Set RBAC policy. Controls which users/groups can access applications."""
@@ -94,11 +109,13 @@ action ToggleNotifications:
     """Enable or disable notifications."""
     any enabled in [True, False]:
         notifications_enabled = enabled
+        observe notifications_enabled within 30s
 
 action ToggleAdminUser:
     """Enable or disable the built-in admin user."""
     any disabled in [True, False]:
         admin_disabled = disabled
+        observe admin_disabled within 30s
 
 # =============================================================================
 # AppProject Management

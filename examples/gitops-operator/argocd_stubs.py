@@ -13,7 +13,7 @@ import json
 
 from spectral.core.results import ActionResult
 from spectral.core.types import Surface
-from spectral.driver import KubectlDriver, action_impl
+from spectral.driver import KubectlDriver, action_impl, observe_impl
 
 
 # =============================================================================
@@ -311,3 +311,38 @@ async def delete_application_cli(
     return await driver.run(
         "-n", namespace, "delete", "application", app_name, "--wait=false",
     )
+
+
+# =============================================================================
+# Observer — queries real system state for comparison with model
+# =============================================================================
+
+
+@observe_impl("argocd", Surface.CLI)
+async def observe_argocd_cli(
+    driver: KubectlDriver,
+    instance_name: str,
+    namespace: str,
+) -> dict:
+    """Observe ArgoCD instance configuration from the live cluster.
+
+    Returns a dict of observable state variable values. The framework
+    compares these against the model's expected state.
+    """
+    result = await driver.run(
+        "-n", namespace, "get", "argocd", instance_name, "-o", "json",
+    )
+    if not result.success or not result.response_data:
+        return {}
+
+    data = result.response_data
+    spec = data.get("spec", {})
+
+    return {
+        "ha_enabled": spec.get("ha", {}).get("enabled", False),
+        "server_replicas": spec.get("server", {}).get("replicas", 1),
+        "repo_replicas": spec.get("repo", {}).get("replicas", 1),
+        "notifications_enabled": spec.get("notifications", {}).get("enabled", False),
+        "admin_disabled": spec.get("disableAdmin", False),
+        "sso_provider": spec.get("sso", {}).get("provider") if spec.get("sso") else None,
+    }

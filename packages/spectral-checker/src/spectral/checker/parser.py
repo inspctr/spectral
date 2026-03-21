@@ -11,6 +11,7 @@ from spectral.core.types import (
     InitBlock,
     InvariantDef,
     NondetChoice,
+    ObserveClause,
     RoleDef,
 )
 
@@ -24,10 +25,16 @@ _ASSERTION_RE = re.compile(
 _ROLE_RE = re.compile(
     r"^role\s+(?P<name>\w+)\s*:"
 )
+_OBSERVABLE_RE = re.compile(
+    r"^observable\s*:"
+)
 
 # Inside action bodies
 _ANY_RE = re.compile(
     r"^(?P<indent>\s*)any\s+(?P<var>\w+)\s+in\s+(?P<expr>.+)\s*:\s*$"
+)
+_OBSERVE_RE = re.compile(
+    r"^\s*observe\s+(?P<vars>.+?)\s+within\s+(?P<timeout>\d+)(?P<unit>[sm])\s*$"
 )
 
 
@@ -152,6 +159,14 @@ class FizzParser:
                 "line_num": line_num,
             }
 
+        m = _OBSERVABLE_RE.match(line)
+        if m:
+            return {
+                "type": "observable",
+                "body_lines": [],
+                "line_num": line_num,
+            }
+
         return None
 
     def _build_spec(
@@ -162,6 +177,7 @@ class FizzParser:
         invariants: list[InvariantDef] = []
         roles: list[RoleDef] = []
         state_vars: dict[str, str] = {}
+        observables: set[str] = set()
         init: InitBlock | None = None
 
         for block in blocks:
@@ -172,9 +188,13 @@ class FizzParser:
                     block["body_lines"]  # type: ignore[arg-type]
                 )
 
+            elif btype == "observable":
+                body_lines: list[str] = block["body_lines"]  # type: ignore[assignment]
+                observables = self._extract_observables(body_lines)
+
             elif btype == "action":
                 name: str = block["name"]  # type: ignore[assignment]
-                body_lines: list[str] = block["body_lines"]  # type: ignore[assignment]
+                body_lines = block["body_lines"]  # type: ignore[assignment]
                 body_text = self._clean_body(body_lines)
 
                 if name == "Init":
@@ -189,6 +209,9 @@ class FizzParser:
                     nondets, guard, remaining_body = self._extract_nondets_and_guard(
                         body_text
                     )
+                    observe_clauses, remaining_body = self._extract_observe_clauses(
+                        remaining_body
+                    )
                     actions.append(ActionDef(
                         name=name,
                         atomic=bool(block.get("atomic", False)),
@@ -196,6 +219,7 @@ class FizzParser:
                         nondets=nondets,
                         guard=guard,
                         body=remaining_body,
+                        observe=observe_clauses,
                     ))
 
             elif btype == "assertion":
@@ -229,6 +253,7 @@ class FizzParser:
             invariants=invariants,
             roles=roles,
             state_vars=state_vars,
+            observables=observables,
         )
 
     def _clean_body(self, body_lines: list[str]) -> str:
@@ -320,6 +345,53 @@ class FizzParser:
             if quote in lines[i]:
                 return lines[i + 1:]
         return lines
+
+    def _extract_observables(self, lines: list[str]) -> set[str]:
+        """Extract observable variable names from an observable: block body.
+
+        Only considers indented lines (part of the block). Unindented lines
+        that leaked in (e.g. state vars after the block) are ignored.
+        """
+        observables: set[str] = set()
+        for line in lines:
+            # Only accept indented lines (actual block content)
+            if not line or not line[0].isspace():
+                continue
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Each line lists one or more variable names, comma-separated
+            for var in stripped.split(","):
+                var = var.strip()
+                if var and var.isidentifier():
+                    observables.add(var)
+        return observables
+
+    def _extract_observe_clauses(
+        self, body: str
+    ) -> tuple[list[ObserveClause], str]:
+        """Extract `observe var1, var2 within Ns` lines from an action body.
+
+        Returns (observe_clauses, remaining_body_without_observe_lines).
+        """
+        clauses: list[ObserveClause] = []
+        remaining: list[str] = []
+
+        for line in body.split("\n"):
+            m = _OBSERVE_RE.match(line)
+            if m:
+                variables = [v.strip() for v in m.group("vars").split(",")]
+                timeout = int(m.group("timeout"))
+                if m.group("unit") == "m":
+                    timeout *= 60
+                clauses.append(ObserveClause(
+                    variables=variables,
+                    timeout_seconds=float(timeout),
+                ))
+            else:
+                remaining.append(line)
+
+        return clauses, "\n".join(remaining).strip()
 
     def _extract_guard(self, body: str) -> tuple[str | None, str]:
         """

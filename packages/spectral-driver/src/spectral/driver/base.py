@@ -82,6 +82,8 @@ class Driver(Protocol):
 
 # Type for a bound action implementation: async fn(driver, **params) -> ActionResult
 ActionImpl = Callable[..., Any]
+# Type for observer: async fn(driver, **params) -> dict[str, Any]
+ObserverImpl = Callable[..., Any]
 
 
 @dataclass
@@ -97,18 +99,33 @@ class BoundAction:
         return await self.impl(self.driver, **params)
 
 
+@dataclass
+class BoundObserver:
+    """An observer implementation bound to its driver."""
+
+    model_name: str
+    surface: Surface
+    impl: ObserverImpl
+    driver: Driver
+
+    async def __call__(self, **params: Any) -> dict[str, Any]:
+        return await self.impl(self.driver, **params)
+
+
 class DriverRegistry:
     """Maps (action_name, surface) to driver + implementation.
 
     The registry is the central coordination point: stubs register themselves
-    via @action_impl, then the explorer or CLI looks up implementations by
-    action name and surface.
+    via @action_impl and @observe_impl, then the explorer or CLI looks up
+    implementations by action name and surface.
     """
 
     def __init__(self) -> None:
         self._impls: dict[tuple[str, Surface], ActionImpl] = {}
         self._drivers: dict[Surface, Driver] = {}
         self._action_surfaces: dict[str, list[Surface]] = defaultdict(list)
+        self._observers: dict[tuple[str, Surface], ObserverImpl] = {}
+        self._observer_surfaces: dict[str, list[Surface]] = defaultdict(list)
 
     def register_driver(self, surface: Surface, driver: Driver) -> None:
         """Register a driver instance for a surface."""
@@ -121,6 +138,15 @@ class DriverRegistry:
         if surface not in self._action_surfaces[action]:
             self._action_surfaces[action].append(surface)
 
+    def register_observer(
+        self, model_name: str, surface: Surface, impl: ObserverImpl,
+    ) -> None:
+        """Register an observer implementation for a model on a surface."""
+        key = (model_name, surface)
+        self._observers[key] = impl
+        if surface not in self._observer_surfaces[model_name]:
+            self._observer_surfaces[model_name].append(surface)
+
     def get(self, action: str, surface: Surface) -> BoundAction:
         """Look up a bound action by name and surface."""
         key = (action, surface)
@@ -131,6 +157,25 @@ class DriverRegistry:
         if driver is None:
             raise KeyError(f"No driver registered for surface '{surface.value}'")
         return BoundAction(action_name=action, surface=surface, impl=impl, driver=driver)
+
+    def get_observer(self, model_name: str, surface: Surface) -> BoundObserver:
+        """Look up a bound observer by model name and surface."""
+        key = (model_name, surface)
+        impl = self._observers.get(key)
+        if impl is None:
+            raise KeyError(
+                f"No observer for model '{model_name}' on surface '{surface.value}'"
+            )
+        driver = self._drivers.get(surface)
+        if driver is None:
+            raise KeyError(f"No driver registered for surface '{surface.value}'")
+        return BoundObserver(
+            model_name=model_name, surface=surface, impl=impl, driver=driver,
+        )
+
+    def observers_for(self, model_name: str) -> list[Surface]:
+        """Return the surfaces that have observers for a model."""
+        return list(self._observer_surfaces.get(model_name, []))
 
     def surfaces_for(self, action: str) -> list[Surface]:
         """Return the surfaces that have implementations for an action."""

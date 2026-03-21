@@ -392,3 +392,170 @@ action Next:
         source = "action Init:\n    x = 0\n"
         spec = self.parser.parse(source)
         assert spec.source == source
+
+
+class TestFizzParserObservables:
+    def setup_method(self) -> None:
+        self.parser = FizzParser()
+
+    def test_observable_block(self) -> None:
+        source = """\
+x = 0
+y = 0
+
+observable:
+    x
+    y
+
+action Init:
+    x = 0
+    y = 0
+"""
+        spec = self.parser.parse(source)
+        assert spec.observables == {"x", "y"}
+
+    def test_observable_comma_separated(self) -> None:
+        source = """\
+x = 0
+y = 0
+
+observable:
+    x, y
+
+action Init:
+    x = 0
+    y = 0
+"""
+        spec = self.parser.parse(source)
+        assert spec.observables == {"x", "y"}
+
+    def test_observable_with_comments(self) -> None:
+        source = """\
+x = 0
+
+observable:
+    # configuration vars
+    x
+
+action Init:
+    x = 0
+"""
+        spec = self.parser.parse(source)
+        assert spec.observables == {"x"}
+
+    def test_no_observable_block(self) -> None:
+        source = """\
+action Init:
+    x = 0
+"""
+        spec = self.parser.parse(source)
+        assert spec.observables == set()
+
+    def test_observe_clause_in_action(self) -> None:
+        source = """\
+x = 0
+
+observable:
+    x
+
+action Init:
+    x = 0
+
+action SetX:
+    any val in [1, 2, 3]:
+        x = val
+        observe x within 30s
+"""
+        spec = self.parser.parse(source)
+        set_x = next(a for a in spec.actions if a.name == "SetX")
+        assert len(set_x.observe) == 1
+        assert set_x.observe[0].variables == ["x"]
+        assert set_x.observe[0].timeout_seconds == 30.0
+        # observe line should not be in the body
+        assert "observe" not in set_x.body
+
+    def test_observe_multiple_vars(self) -> None:
+        source = """\
+x = 0
+y = 0
+
+observable:
+    x
+    y
+
+action Init:
+    x = 0
+    y = 0
+
+action SetBoth:
+    x = 1
+    y = 2
+    observe x, y within 60s
+"""
+        spec = self.parser.parse(source)
+        action = next(a for a in spec.actions if a.name == "SetBoth")
+        assert len(action.observe) == 1
+        assert action.observe[0].variables == ["x", "y"]
+        assert action.observe[0].timeout_seconds == 60.0
+
+    def test_observe_minutes_unit(self) -> None:
+        source = """\
+x = 0
+
+observable:
+    x
+
+action Init:
+    x = 0
+
+action SlowAction:
+    x = 1
+    observe x within 2m
+"""
+        spec = self.parser.parse(source)
+        action = next(a for a in spec.actions if a.name == "SlowAction")
+        assert action.observe[0].timeout_seconds == 120.0
+
+    def test_multiple_observe_clauses(self) -> None:
+        source = """\
+x = 0
+y = 0
+
+observable:
+    x
+    y
+
+action Init:
+    x = 0
+    y = 0
+
+action MixedTiming:
+    x = 1
+    y = 2
+    observe x within 10s
+    observe y within 60s
+"""
+        spec = self.parser.parse(source)
+        action = next(a for a in spec.actions if a.name == "MixedTiming")
+        assert len(action.observe) == 2
+        assert action.observe[0].variables == ["x"]
+        assert action.observe[0].timeout_seconds == 10.0
+        assert action.observe[1].variables == ["y"]
+        assert action.observe[1].timeout_seconds == 60.0
+
+    def test_action_without_observe_has_empty_list(self) -> None:
+        source = """\
+x = 0
+
+observable:
+    x
+
+action Init:
+    x = 0
+
+action NoObserve:
+    x = x + 1
+"""
+        spec = self.parser.parse(source)
+        action = next(a for a in spec.actions if a.name == "NoObserve")
+        assert action.observe == []

@@ -32,6 +32,18 @@ class Parameter:
 
 
 @dataclass
+class ObserveClause:
+    """An observation directive from an action body.
+
+    Declares which observable state variables to verify against the real
+    system after this action executes, with a timeout for eventual consistency.
+    """
+
+    variables: list[str]
+    timeout_seconds: float
+
+
+@dataclass
 class ActionDef:
     """Definition of a single action in a .fizz spec."""
 
@@ -43,6 +55,7 @@ class ActionDef:
     surfaces: list[Surface] = field(default_factory=list)
     stub: str | None = None
     fair: bool = False
+    observe: list[ObserveClause] = field(default_factory=list)
 
 
 @dataclass
@@ -91,3 +104,4 @@ class FizzSpec:
     invariants: list[InvariantDef] = field(default_factory=list)
     roles: list[RoleDef] = field(default_factory=list)
     state_vars: dict[str, str] = field(default_factory=dict)
+    observables: set[str] = field(default_factory=set)

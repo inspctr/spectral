@@ -9,12 +9,11 @@ namespace = "openshift-gitops"
 timeout = 120
 
 # Login credentials (uncomment and fill in for your cluster):
-# login_server = "https://api.osd-414-0.kor2.p1.openshiftapps.com:6443"
+# login_server = "https://api.cluster.example.com:6443"
 # login_user = "kubeadmin"
-# login_password = "//aN8mmMsU2yTvWZ"
+# login_password = "secret"
 #
 # Or use token-based login:
-# login_server = "https://api.cluster.example.com:6443"
 # login_token = "sha256~..."
 
 # Sub-model: each ArgoCD instance follows argocd_instance.fizz

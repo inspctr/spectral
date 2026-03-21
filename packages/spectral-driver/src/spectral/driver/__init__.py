@@ -3,17 +3,19 @@
 from spectral.core.types import Surface
 from spectral.driver.base import (
     BoundAction,
+    BoundObserver,
     DriverConfig,
     DriverRegistry,
     KubeConfig,
     ObservedState,
 )
-from spectral.driver.decorators import action_impl
+from spectral.driver.decorators import action_impl, observe_impl
 from spectral.driver.kubectl import KubectlDriver
 from spectral.driver.snapshots import SnapshotStore
 
 __all__ = [
     "BoundAction",
+    "BoundObserver",
     "DriverConfig",
     "DriverRegistry",
     "KubeConfig",
@@ -22,4 +24,5 @@ __all__ = [
     "SnapshotStore",
     "Surface",
     "action_impl",
+    "observe_impl",
 ]

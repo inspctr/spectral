@@ -39,7 +39,23 @@ from hypothesis.stateful import (
     rule,
 )
 
-from spectral.core.types import ActionDef, FizzSpec, NondetChoice, Surface
+import time
+
+from spectral.core.types import ActionDef, FizzSpec, NondetChoice, ObserveClause, Surface
+
+
+def _get_event_loop() -> asyncio.AbstractEventLoop:
+    """Get the current event loop, creating one if needed."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+        return loop
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        return loop
 from spectral.driver.base import DriverRegistry
 from spectral.explorer.model import ModelState, SubModelManager
 from spectral.explorer.strategies import is_static_domain, nondets_to_strategies
@@ -235,6 +251,7 @@ def build_state_machine(
         triggers_lifecycle = action.name in lifecycle_actions
         method = _make_parent_rule(
             action, registry, surfaces, dynamic_nondets, has_choice_guard, triggers_lifecycle,
+            observables=spec.observables or None,
         )
 
         needs_precondition = bool(dynamic_nondets) or guard_is_state_only
@@ -262,6 +279,7 @@ def build_state_machine(
 
             method = _make_sub_model_rule(
                 sm.name, action, registry, surfaces, dynamic_nondets, has_choice_guard,
+                sm_spec=sm.spec,
             )
 
             # Sub-model actions always need a precondition (instance must exist and be ready)
@@ -297,7 +315,7 @@ def build_state_machine(
 
     def teardown(self: Any) -> None:
         try:
-            loop = asyncio.get_event_loop()
+            loop = _get_event_loop()
             if loop.is_closed():
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
@@ -307,7 +325,11 @@ def build_state_machine(
 
     attrs["teardown"] = teardown
 
-    return type("SpectralExplorer", (RuleBasedStateMachine,), attrs)
+    # Use a unique name to avoid Hypothesis class/database collisions
+    import hashlib
+    content_hash = hashlib.md5(spec.source.encode()).hexdigest()[:8]
+    class_name = f"SpectralExplorer_{content_hash}"
+    return type(class_name, (RuleBasedStateMachine,), attrs)
 
 
 def _make_parent_rule(
@@ -317,6 +339,7 @@ def _make_parent_rule(
     dynamic_nondets: list[Any],
     has_choice_guard: bool,
     triggers_lifecycle: bool,
+    observables: set[str] | None = None,
 ) -> Any:
     """Create a rule for a parent-level action."""
 
@@ -356,6 +379,18 @@ def _make_parent_rule(
         # Execute through real system
         _execute_stubs(action.name, kwargs, registry, surfaces, self)
 
+        # Verify observations if declared
+        if action.observe and observables:
+            _execute_observations(
+                observe_clauses=action.observe,
+                observables=observables,
+                model_name="__parent__",
+                expected_state=dict(self._model._state),
+                observer_params=kwargs,
+                registry=registry,
+                surfaces=surfaces,
+            )
+
     method.__name__ = action.name
     method.__qualname__ = action.name
     return method
@@ -368,6 +403,7 @@ def _make_sub_model_rule(
     surfaces: list[Surface] | None,
     dynamic_nondets: list[Any],
     has_choice_guard: bool,
+    sm_spec: FizzSpec | None = None,
 ) -> Any:
     """Create a rule for a sub-model action.
 
@@ -418,6 +454,18 @@ def _make_sub_model_rule(
         stub_kwargs = {**instance.params, **kwargs}
         _execute_stubs(action.name, stub_kwargs, registry, surfaces, self)
 
+        # Verify observations if declared
+        if action.observe and sm_spec and sm_spec.observables:
+            _execute_observations(
+                observe_clauses=action.observe,
+                observables=sm_spec.observables,
+                model_name=sm_name,
+                expected_state=dict(instance._state),
+                observer_params=stub_kwargs,
+                registry=registry,
+                surfaces=surfaces,
+            )
+
     method.__name__ = f"{sm_name}__{action.name}"
     method.__qualname__ = f"{sm_name}__{action.name}"
     return method
@@ -458,13 +506,107 @@ def _execute_stubs(
         else:
             filtered = {k: v for k, v in kwargs.items() if k in accepted}
 
-        result = asyncio.get_event_loop().run_until_complete(
+        result = _get_event_loop().run_until_complete(
             bound(**filtered)
         )
         if not result.success:
             raise AssertionError(
                 f"Action {action_name} failed on {surface.value}: {result.error}"
             )
+
+
+def _execute_observations(
+    observe_clauses: list[ObserveClause],
+    observables: set[str],
+    model_name: str,
+    expected_state: dict[str, Any],
+    observer_params: dict[str, Any],
+    registry: DriverRegistry,
+    surfaces: list[Surface] | None,
+    poll_interval: float = 2.0,
+) -> None:
+    """Poll observer stubs until observed state matches model expectations.
+
+    For each observe clause, queries the registered observer(s) and compares
+    the returned values against the model's expected state. Retries up to
+    the clause's timeout_seconds before failing.
+
+    Args:
+        observe_clauses: List of ObserveClause from the action definition.
+        observables: Set of variable names declared observable in the spec.
+        model_name: Model identifier for observer lookup (e.g. "argocd_instance").
+        expected_state: The model's state after the action executed.
+        observer_params: Parameters to pass to the observer (e.g. instance_name, namespace).
+        registry: DriverRegistry with observer implementations.
+        surfaces: Which surfaces to check. None = all registered.
+        poll_interval: Seconds between observation retries.
+    """
+    available = registry.observers_for(model_name)
+    if not available:
+        return
+
+    target_surfaces = surfaces if surfaces else available
+    active_surfaces = [s for s in target_surfaces if s in available]
+    if not active_surfaces:
+        return
+
+    loop = _get_event_loop()
+
+    for clause in observe_clauses:
+        # Only observe variables that are declared observable
+        vars_to_check = [v for v in clause.variables if v in observables]
+        if not vars_to_check:
+            continue
+
+        deadline = time.monotonic() + clause.timeout_seconds
+        last_observed: dict[str, Any] = {}
+        last_mismatches: dict[str, tuple[Any, Any]] = {}
+
+        while True:
+            for surface in active_surfaces:
+                bound = registry.get_observer(model_name, surface)
+
+                # Filter params to match observer signature
+                sig = inspect.signature(bound.impl)
+                accepted = set(sig.parameters.keys()) - {"self", "driver"}
+                has_var_keyword = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if has_var_keyword:
+                    filtered = observer_params
+                else:
+                    filtered = {
+                        k: v for k, v in observer_params.items() if k in accepted
+                    }
+
+                observed = loop.run_until_complete(bound(**filtered))
+                last_observed.update(observed)
+
+            # Check all requested variables
+            last_mismatches = {}
+            for var in vars_to_check:
+                if var not in last_observed:
+                    continue  # Observer didn't return this var — skip
+                expected = expected_state.get(var)
+                actual = last_observed[var]
+                if actual != expected:
+                    last_mismatches[var] = (expected, actual)
+
+            if not last_mismatches:
+                break  # All match
+
+            if time.monotonic() >= deadline:
+                mismatch_details = "; ".join(
+                    f"{var}: expected {exp!r}, observed {act!r}"
+                    for var, (exp, act) in last_mismatches.items()
+                )
+                raise AssertionError(
+                    f"Observation mismatch after {clause.timeout_seconds}s on "
+                    f"model '{model_name}': {mismatch_details}"
+                )
+
+            time.sleep(poll_interval)
 
 
 def _make_invariant(inv_name: str, include_sub_models: bool = False) -> Any:

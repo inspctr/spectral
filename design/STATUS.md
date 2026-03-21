@@ -1,6 +1,6 @@
 # Spectral — Project Status
 
-**Last updated:** 2026-03-20
+**Last updated:** 2026-03-21
 
 ---
 
@@ -14,9 +14,11 @@ Projects are configured via `spectral.toml` with per-surface stubs, config
 params, and optional login credentials. **Sub-model support** enables
 hierarchical model composition — parameterized sub-model templates (e.g.,
 ArgoCD instances) are flattened into the parent state machine with
-instance-scoped preconditions and invariants. 203 unit tests passing; 16/16
-smoke test roundtrips pass against a live OSD 4.14 cluster with GitOps
-operator v1.20.
+instance-scoped preconditions and invariants. **Observation system** enables
+verifying real system state matches the model after actions, with configurable
+timeouts for eventually-consistent systems. 216 unit tests passing; live
+cluster endurance run (7+ hours, 500 examples × 15 steps) completed
+successfully against OSD 4.14 with GitOps operator v1.20.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
@@ -38,7 +40,7 @@ All interchange types implemented as dataclasses and enums. Zero dependencies.
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `types.py` | Done | `FizzSpec`, `ActionDef`, `NondetChoice`, `InvariantDef`, `InitBlock`, `RoleDef`, `ActionStub`, `Surface`, `Parameter` |
+| `types.py` | Done | `FizzSpec`, `ActionDef`, `NondetChoice`, `InvariantDef`, `InitBlock`, `RoleDef`, `ActionStub`, `Surface`, `Parameter`, `ObserveClause` |
 | `results.py` | Done | `VerificationResult`, `CounterexampleTrace`, `TraceStep`, `ActionResult`, `ReproStep`, `DiscrepancyReport` |
 | `config.py` | Done | `CheckerConfig` |
 | `project.py` | Done | `ProjectConfig`, `SurfaceConfig`, `SubModelConfig` — loads `spectral.toml` project config including sub-model definitions |
@@ -53,7 +55,7 @@ possible.
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `parser.py` | Done | FizzBee-dialect parser: block identification, state var extraction, `any` binding peeling, guard extraction |
+| `parser.py` | Done | FizzBee-dialect parser: block identification, state var extraction, `any` binding peeling, guard extraction, `observable:` block parsing, `observe ... within ...` clause extraction |
 | `validator.py` | Done | AST-based transpilable Python subset validator. Rejects imports, lambdas, f-strings, arbitrary calls, try/except, async |
 | `simulator.py` | Done | Concrete BFS state explorer with `exec()`-based action evaluation, cartesian nondet enumeration, invariant checking |
 | `roundtrips.py` | Done | BFS-based minimal cycle finder in state graphs (for CRUD-style smoke test loops) |
@@ -64,24 +66,24 @@ possible.
 
 ### spectral-driver (Instrumentation)
 
-**Status: Complete — oc/kubectl driver with command logging, snapshots, and stubs**
+**Status: Complete — oc/kubectl driver with command logging, snapshots, stubs, and observers**
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `base.py` | Done | `Driver` protocol, `DriverRegistry`, `BoundAction`, `ObservedState`, `KubeConfig` with `from_surface_params()` factory, login credentials |
-| `kubectl.py` | Done | Async oc/kubectl wrapper: configurable binary, `oc login` (user/password or token), `CommandRecord` logging, explicit `-n` override support, apply, delete, patch, label, observe, wait_for |
-| `decorators.py` | Done | `@action_impl(action_name, surface)` decorator for stub registration |
-| `loader.py` | Done | `load_stubs_module(path)`, `register_stubs(module, registry)` |
+| `base.py` | Done | `Driver` protocol, `DriverRegistry` (action + observer registration), `BoundAction`, `BoundObserver`, `ObservedState`, `KubeConfig` with `from_surface_params()` factory, login credentials |
+| `kubectl.py` | Done | Async oc/kubectl wrapper: configurable binary, `oc login` (user/password or token), auto-retry on Unauthorized, `CommandRecord` logging, explicit `-n` override support, apply, delete, patch, label, observe, wait_for |
+| `decorators.py` | Done | `@action_impl(action_name, surface)` and `@observe_impl(model_name, surface)` decorators for stub/observer registration |
+| `loader.py` | Done | `load_stubs_module(path)`, `register_stubs(module, registry)` — discovers and registers both `@action_impl` and `@observe_impl` functions |
 | `snapshots.py` | Done | `SnapshotStore` with K8s-aware diffing (auto-ignores uid, resourceVersion, etc.) |
 | `cli.py` | Done | `spectral-driver list/run` with `--dry-run`, `--snapshot-create/update`, `--action`, `--namespace`, `--context` |
 
 ### spectral-explorer (Property-Based Testing)
 
-**Status: Complete — Hypothesis state machine + roundtrip smoke tests + sub-model support**
+**Status: Complete — Hypothesis state machine + roundtrip smoke tests + sub-model support + observation**
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `SubModelSpec` dataclass for builder-level config |
+| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses, comparing observed state against model with configurable timeouts |
 | `model.py` | Done | Model state tracker with sub-model support: `ModelState` (initialize, apply_action, check_invariants, notify_sub_models, check_all_invariants), `SubModelInstance` (per-instance state with param injection), `SubModelManager` (instance lifecycle, ready_when gating, param_mapping, cross-instance invariant checking) |
 | `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
@@ -93,6 +95,62 @@ possible.
 **Status: Scaffolded only (Phase 4)**
 
 Placeholder CLI that exits with "not yet implemented".
+
+---
+
+## Observation System
+
+The observation system verifies that the real system state matches what the
+model predicts after actions execute. This is the oracle mechanism that turns
+action fuzzing into true model-based testing.
+
+**Fizz syntax:**
+```fizz
+# Declare which state vars can be checked against reality
+observable:
+    ha_enabled
+    server_replicas
+    notifications_enabled
+
+action ConfigureHA:
+    any enabled in [True, False]:
+        ha_enabled = enabled
+        observe ha_enabled within 30s
+
+action ScaleArgoCD:
+    any component in ["server_replicas", "repo_replicas"]:
+        any replicas in [1, 2, 3]:
+            ...
+            observe server_replicas, repo_replicas within 30s
+```
+
+**Observer stubs** — one per model per surface, returning multiple observed
+values per call to conserve API/CLI calls:
+```python
+@observe_impl("argocd", Surface.CLI)
+async def observe_argocd_cli(driver, instance_name, namespace) -> dict:
+    result = await driver.run("-n", namespace, "get", "argocd", instance_name, "-o", "json")
+    spec = (result.response_data or {}).get("spec", {})
+    return {
+        "ha_enabled": spec.get("ha", {}).get("enabled", False),
+        "server_replicas": spec.get("server", {}).get("replicas", 1),
+        "notifications_enabled": spec.get("notifications", {}).get("enabled", False),
+    }
+```
+
+**Execution flow:**
+1. Action stubs execute (existing behavior)
+2. If the action has `observe` clauses, the framework calls registered observers
+3. Compares returned values against model state for each observed variable
+4. If mismatch, retries every 2s up to the `within` timeout
+5. If still mismatched after timeout → `AssertionError` with clear mismatch details
+6. If no observer registered → silently skipped (model-only mode works unchanged)
+
+**Design principles:**
+- `observable:` marks where user expectation can clash with reality
+- `within 30s` encodes the user's expectation of system responsiveness
+- Different surfaces can observe different vars (CLI shows spec, UI shows status)
+- Framework intersects: (observe clause vars) ∩ (observable declaration) ∩ (observer returned keys)
 
 ---
 
@@ -122,7 +180,7 @@ params = {namespace = "ns"}
 
 [sub_models.argocd.surfaces.cli]
 stubs = "argocd_stubs.py"
-binary = "argocd"
+binary = "oc"
 ```
 
 ---
@@ -158,7 +216,7 @@ params = {namespace = "ns"}
 
 [sub_models.argocd.surfaces.cli]
 stubs = "argocd_stubs.py"
-binary = "argocd"
+binary = "oc"
 ```
 
 Each surface gets its own stubs file and arbitrary config params. The framework
@@ -184,13 +242,13 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 ## Test Suite
 
-203 tests, all passing.
+216 tests, all passing.
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
 | `tests/unit/test_core/test_types.py` | 5 | Core type construction |
 | `tests/unit/test_core/test_project.py` | 13 | ProjectConfig loading: surfaces, sub-models, params |
-| `tests/unit/test_checker/test_parser.py` | 25 | Parser: blocks, guards, nondets, roles, fixtures |
+| `tests/unit/test_checker/test_parser.py` | 34 | Parser: blocks, guards, nondets, roles, fixtures, observables |
 | `tests/unit/test_checker/test_validator.py` | 36 | Subset validator: allowed/rejected constructs |
 | `tests/unit/test_checker/test_simulator.py` | 18 | Simulator: counter, k8s_operator, gitops_operator, violations, reachability, deadlock |
 | `tests/unit/test_driver/test_base.py` | 10 | Registry, bound actions, config |
@@ -200,7 +258,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 | `tests/unit/test_driver/test_snapshots.py` | 12 | Snapshot capture, compare, K8s field ignoring |
 | `tests/unit/test_explorer/test_strategies.py` | 6 | Static/dynamic domain splitting |
 | `tests/unit/test_explorer/test_model.py` | 18 | Model state, sub-model instances, sub-model managers, lifecycle notifications |
-| `tests/unit/test_explorer/test_builder.py` | 4 | Hypothesis state machine runs, violation detection |
+| `tests/unit/test_explorer/test_builder.py` | 8 | Hypothesis state machine runs, violation detection, observation pass/fail/skip |
 | `tests/unit/test_explorer/test_roundtrips.py` | 9 | Roundtrip extraction from counter and gitops specs |
 | `tests/unit/test_explorer/test_validation.py` | 15 | Stub validation, roundtrip classification, filtering |
 
@@ -219,7 +277,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 | Directory | Description |
 |-----------|-------------|
-| `examples/gitops-operator/` | Split model: `operator.fizz` (13 actions, 3 invariants) + `argocd_instance.fizz` (22 actions, 10 invariants). Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs). Sub-model composition wired end-to-end via CLI. |
+| `examples/gitops-operator/` | Split model: `operator.fizz` (13 actions, 3 invariants) + `argocd_instance.fizz` (22 actions, 10 invariants, 6 observables, 5 observe clauses). Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs + 1 observer). Sub-model composition wired end-to-end via CLI. |
 
 ---
 
@@ -252,15 +310,15 @@ spectral/
 │   ├── spectral-checker/       # Concrete BFS simulation — complete
 │   ├── spectral-modeler/       # Doc → model — scaffolded
 │   ├── spectral-driver/        # oc/kubectl instrumentation — complete
-│   └── spectral-explorer/      # Hypothesis state machine + sub-models — complete
+│   └── spectral-explorer/      # Hypothesis state machine + sub-models + observation — complete
 ├── tests/
 │   ├── unit/test_core/         # 18 tests
-│   ├── unit/test_checker/      # 79 tests
+│   ├── unit/test_checker/      # 88 tests
 │   ├── unit/test_driver/       # 54 tests
-│   ├── unit/test_explorer/     # 52 tests
+│   ├── unit/test_explorer/     # 56 tests
 │   ├── integration/            # Empty
 │   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator
-└── examples/gitops-operator/   # Split model: operator.fizz + argocd_instance.fizz + stubs
+└── examples/gitops-operator/   # Split model: operator.fizz + argocd_instance.fizz + stubs + observer
 ```
 
 ---
@@ -273,7 +331,10 @@ spectral/
 - **Roundtrip extraction**: BFS finds minimal cycles (e.g., Create→Delete) in the state graph for stub smoke tests, avoiding full exploration.
 - **Guards as `precondition()` + `assume()`**: AST analysis splits guards — state-only guards become `@precondition` (Hypothesis skips the rule entirely before generating inputs), choice-dependent guards use `assume()`. This solved a critical `filter_too_much` issue with complex models (33 actions).
 - **Parameterized sub-model templates**: Sub-models are `.fizz` files describing one instance. The framework instantiates them per parent lifecycle action, with unidirectional data flow (parent → child via param_mapping), `ready_when` gating, and action flattening into the parent Hypothesis state machine.
+- **Observation as user expectation**: `observable:` marks state vars where model and reality can diverge. `observe X within 30s` encodes the user's expectation of system responsiveness — a timeout violation is a real finding.
+- **Observer stubs per surface**: Different surfaces observe different state. One observer per model per surface returns multiple vars per call. Framework intersects requested vars with what the observer provides.
 - **Project config (`spectral.toml`)**: Surface-agnostic project setup. Each surface has its own stubs and config params. Sub-models have their own surface configs. No platform-specific coupling in the framework.
+- **Session management**: Auto-retry on Unauthorized in KubectlDriver, pre-flight connectivity check, login credentials in spectral.toml. Enables multi-hour unattended test runs.
 - **Model-only actions**: Actions without stubs continue in smoke tests — model state is updated, real execution is skipped. Represents things the real system does automatically (e.g., operator reconciliation).
 - **Configurable CLI binary**: `KubeConfig.binary` defaults to `oc`, supports `kubectl` or any compatible binary. Login credentials (user/password or token) configurable in spectral.toml.
 - **Command logging**: `CommandRecord` captures all CLI commands executed during a run. `--show-commands` flag prints them for debugging and auditability.
@@ -284,30 +345,26 @@ spectral/
 
 ## Live Cluster Verification
 
-Successfully ran 16/16 roundtrip smoke tests against a live OSD 4.14 cluster
-with OpenShift GitOps operator v1.20.0 (March 2026).
+Successfully ran against a live OSD 4.14 cluster with OpenShift GitOps
+operator v1.20.0 (March 2026).
 
-**Results:**
-- 7 single-step roundtrips: ConfigureHA, ScaleArgoCD, ConfigureSSO, ConfigureRBAC, ToggleNotifications, ToggleAdminUser, CreateApplication — all PASS (~800ms each)
-- 9 multi-step roundtrips involving CreateArgoCD in non-default namespace — all PASS (including ~30s wait for ArgoCD availability on first creation)
-- 49 `oc` commands executed total across 16 roundtrips
-- Model-only steps (OperatorReconcile, DisableDefaultInstance, SetNamespaceResourceQuota) correctly skipped real execution while updating model state
+**Smoke tests (split stubs):**
+- 13 passed, 0 failed, 7 model-only skipped (20 roundtrips, 62 `oc` commands)
+- Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs)
 
-**Hypothesis exploration** also verified against the same cluster:
-- 20 examples x 5 steps with live stubs — all pass (~3 min)
-- 100 examples x 10 steps model-only — all pass (~53s)
-- `precondition()` optimization eliminated the `filter_too_much` failures that previously made exploration impossible with the 33-action model
+**Hypothesis exploration:**
+- Composed explore: 5x3 with live stubs — passes (~34s)
+- Endurance run: 500 examples × 15 steps — ran 7+ hours with zero failures
+- Auto-login on Unauthorized kept session alive throughout
 
-**Composed model exploration** (model-only):
-- operator.fizz (13 actions, 3 invariants) + argocd_instance.fizz (22 actions, 10 invariants)
-- 50 examples x 10 steps — all pass (~5.5s)
-- All 13 invariants hold; 1 unreachable action warning (ApplicationDegrades)
+**Model-only exploration:**
+- 50 examples × 10 steps — passes (~6.7s)
+- Composed model: operator.fizz (13 actions) + argocd_instance.fizz (22 actions) = 35 rules
 
 ---
 
 ## Next Steps
 
-1. **Integration test** — Test composed model with live cluster end-to-end
-2. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
-3. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
-4. **More surfaces** — Add API and UI stubs for cross-surface parity testing
+1. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
+2. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
+3. **More surfaces** — Add API and UI stubs for cross-surface parity testing
