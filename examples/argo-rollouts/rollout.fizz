@@ -1,0 +1,592 @@
+# spec: rollout.fizz
+#
+# Model of Argo Rollouts — progressive delivery for Kubernetes.
+#
+# Covers:
+#   - Rollout lifecycle (Healthy, Progressing, Paused, Degraded)
+#   - Canary strategy (setWeight steps, pause steps, inline analysis)
+#   - Blue-Green strategy (preview, promotion gate, active switch)
+#   - AnalysisRun lifecycle (Pending, Running, Successful, Failed, Inconclusive)
+#   - Abort and rollback behavior
+#   - ReplicaSet scaling (canary/preview scale-up, old RS scale-down)
+#   - Traffic management (weight-based splitting)
+#   - Background analysis (concurrent with canary steps)
+#   - Manual and automatic promotion
+#
+# Nondeterministic choices model:
+#   - Analysis outcomes (success, failure, inconclusive)
+#   - User actions (promote, abort, update image)
+#   - Strategy selection (canary vs blue-green)
+#
+# Key invariants ensure:
+#   - Traffic never goes to a scaled-down ReplicaSet
+#   - Abort always returns traffic to stable/active
+#   - Degraded state is always recoverable
+#   - Active RS is always fully scaled
+
+# =============================================================================
+# State
+# =============================================================================
+
+# Rollouts: name -> {strategy, phase, image, stable_image,
+#                     canary_weight, current_step, total_steps,
+#                     pause_reason, active_rs, preview_rs,
+#                     stable_rs_ready, canary_rs_ready,
+#                     auto_promotion, has_background_analysis,
+#                     bg_analysis_status, has_traffic_mgmt}
+rollouts = {}
+
+# AnalysisRuns: run_name -> {rollout, phase, is_background, measurements_taken}
+analysis_runs = {}
+
+# ReplicaSets: rs_name -> {rollout, revision, replicas, available}
+replica_sets = {}
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    rollouts = {}
+    analysis_runs = {}
+    replica_sets = {}
+
+# =============================================================================
+# Rollout Lifecycle
+# =============================================================================
+
+action CreateRollout:
+    """Create a new Rollout with a deployment strategy."""
+    any name in unique("rollout"):
+        any strategy in ["canary", "bluegreen"]:
+            if name not in rollouts:
+                rs_name = name + "-stable"
+                rollouts[name] = {
+                    "strategy": strategy,
+                    "phase": "Healthy",
+                    "image": "v1",
+                    "stable_image": "v1",
+                    "canary_weight": 0,
+                    "current_step": 0,
+                    "total_steps": 3,
+                    "pause_reason": None,
+                    "active_rs": rs_name,
+                    "preview_rs": None,
+                    "stable_rs_ready": True,
+                    "canary_rs_ready": False,
+                    "auto_promotion": True,
+                    "has_background_analysis": False,
+                    "bg_analysis_status": None,
+                    "has_traffic_mgmt": False,
+                }
+                replica_sets[rs_name] = {
+                    "rollout": name,
+                    "revision": 1,
+                    "replicas": 3,
+                    "available": True,
+                }
+
+action UpdateImage:
+    """Update the Rollout image, triggering a progressive rollout."""
+    any name in rollouts:
+        any new_image in ["v2", "v3", "v4"]:
+            if rollouts[name]["phase"] == "Healthy":
+                if rollouts[name]["image"] != new_image:
+                    rollouts[name]["image"] = new_image
+                    rollouts[name]["phase"] = "Progressing"
+                    rollouts[name]["current_step"] = 0
+                    rollouts[name]["canary_weight"] = 0
+
+                    # Create canary/preview RS
+                    new_rs = name + "-" + new_image
+                    rollouts[name]["preview_rs"] = new_rs
+                    rollouts[name]["canary_rs_ready"] = False
+                    if new_rs not in replica_sets:
+                        replica_sets[new_rs] = {
+                            "rollout": name,
+                            "revision": 2,
+                            "replicas": 0,
+                            "available": False,
+                        }
+
+action DeleteRollout:
+    """Delete a Rollout and its ReplicaSets."""
+    any name in rollouts:
+        # Clean up ReplicaSets
+        to_delete = []
+        for rs_name in replica_sets:
+            if replica_sets[rs_name]["rollout"] == name:
+                to_delete.append(rs_name)
+        for rs_name in to_delete:
+            del replica_sets[rs_name]
+        # Clean up AnalysisRuns
+        ar_delete = []
+        for ar_name in analysis_runs:
+            if analysis_runs[ar_name]["rollout"] == name:
+                ar_delete.append(ar_name)
+        for ar_name in ar_delete:
+            del analysis_runs[ar_name]
+        del rollouts[name]
+
+# =============================================================================
+# Canary Progression
+# =============================================================================
+
+action ScaleUpCanaryRS:
+    """Scale up the canary ReplicaSet during a canary rollout."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "canary":
+            if rollouts[name]["phase"] == "Progressing":
+                preview_rs = rollouts[name]["preview_rs"]
+                if preview_rs is not None:
+                    if not rollouts[name]["canary_rs_ready"]:
+                        replica_sets[preview_rs]["replicas"] = 3
+                        replica_sets[preview_rs]["available"] = True
+                        rollouts[name]["canary_rs_ready"] = True
+
+action CanarySetWeight:
+    """Execute a setWeight canary step — shift traffic to canary."""
+    any name in rollouts:
+        any weight in [25, 50, 75, 100]:
+            if rollouts[name]["strategy"] == "canary":
+                if rollouts[name]["phase"] == "Progressing":
+                    if rollouts[name]["canary_rs_ready"]:
+                        step = rollouts[name]["current_step"]
+                        if step < rollouts[name]["total_steps"]:
+                            rollouts[name]["canary_weight"] = weight
+                            rollouts[name]["current_step"] = step + 1
+
+action CanaryPause:
+    """Execute a pause canary step — halt progression."""
+    any name in rollouts:
+        any pause_type in ["indefinite", "timed"]:
+            if rollouts[name]["strategy"] == "canary":
+                if rollouts[name]["phase"] == "Progressing":
+                    if rollouts[name]["canary_rs_ready"]:
+                        step = rollouts[name]["current_step"]
+                        if step < rollouts[name]["total_steps"]:
+                            rollouts[name]["phase"] = "Paused"
+                            rollouts[name]["pause_reason"] = "CanaryPauseStep"
+                            rollouts[name]["current_step"] = step + 1
+
+action CanaryTimedResume:
+    """A timed pause duration expires — resume progression."""
+    any name in rollouts:
+        if rollouts[name]["phase"] == "Paused":
+            if rollouts[name]["pause_reason"] == "CanaryPauseStep":
+                rollouts[name]["phase"] = "Progressing"
+                rollouts[name]["pause_reason"] = None
+
+action CanaryInlineAnalysis:
+    """Execute an inline analysis step — blocks until AnalysisRun completes."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "canary":
+            if rollouts[name]["phase"] == "Progressing":
+                if rollouts[name]["canary_rs_ready"]:
+                    step = rollouts[name]["current_step"]
+                    if step < rollouts[name]["total_steps"]:
+                        ar_name = name + "-inline-" + str(step)
+                        if ar_name not in analysis_runs:
+                            analysis_runs[ar_name] = {
+                                "rollout": name,
+                                "phase": "Pending",
+                                "is_background": False,
+                                "measurements_taken": 0,
+                            }
+                            rollouts[name]["current_step"] = step + 1
+
+action CanaryPromote:
+    """Promote canary to stable after all steps complete."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "canary":
+            if rollouts[name]["phase"] == "Progressing":
+                step = rollouts[name]["current_step"]
+                if step >= rollouts[name]["total_steps"]:
+                    if rollouts[name]["canary_rs_ready"]:
+                        # Check no pending inline analyses
+                        has_pending = False
+                        for ar_name in analysis_runs:
+                            ar = analysis_runs[ar_name]
+                            if ar["rollout"] == name:
+                                if not ar["is_background"]:
+                                    if ar["phase"] in ("Pending", "Running"):
+                                        has_pending = True
+                        if not has_pending:
+                            old_rs = rollouts[name]["active_rs"]
+                            new_rs = rollouts[name]["preview_rs"]
+                            rollouts[name]["active_rs"] = new_rs
+                            rollouts[name]["preview_rs"] = None
+                            rollouts[name]["stable_image"] = rollouts[name]["image"]
+                            rollouts[name]["canary_weight"] = 0
+                            rollouts[name]["phase"] = "Healthy"
+                            rollouts[name]["stable_rs_ready"] = True
+                            rollouts[name]["canary_rs_ready"] = False
+                            # Scale down old RS
+                            if old_rs in replica_sets:
+                                replica_sets[old_rs]["replicas"] = 0
+                                replica_sets[old_rs]["available"] = False
+
+# =============================================================================
+# Blue-Green Progression
+# =============================================================================
+
+action BlueGreenScaleUpPreview:
+    """Scale up the preview ReplicaSet for a blue-green rollout."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "bluegreen":
+            if rollouts[name]["phase"] == "Progressing":
+                preview_rs = rollouts[name]["preview_rs"]
+                if preview_rs is not None:
+                    if not rollouts[name]["canary_rs_ready"]:
+                        replica_sets[preview_rs]["replicas"] = 3
+                        replica_sets[preview_rs]["available"] = True
+                        rollouts[name]["canary_rs_ready"] = True
+
+action BlueGreenPrePromotionAnalysis:
+    """Start pre-promotion analysis for a blue-green rollout."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "bluegreen":
+            if rollouts[name]["phase"] == "Progressing":
+                if rollouts[name]["canary_rs_ready"]:
+                    ar_name = name + "-pre-promotion"
+                    if ar_name not in analysis_runs:
+                        analysis_runs[ar_name] = {
+                            "rollout": name,
+                            "phase": "Pending",
+                            "is_background": False,
+                            "measurements_taken": 0,
+                        }
+
+action BlueGreenPromotionGate:
+    """Blue-green rollout reaches promotion gate — pause if manual."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "bluegreen":
+            if rollouts[name]["phase"] == "Progressing":
+                if rollouts[name]["canary_rs_ready"]:
+                    # Check pre-promotion analysis passed (if it exists)
+                    pre_ar = name + "-pre-promotion"
+                    pre_ok = True
+                    if pre_ar in analysis_runs:
+                        if analysis_runs[pre_ar]["phase"] != "Successful":
+                            pre_ok = False
+                    if pre_ok:
+                        if not rollouts[name]["auto_promotion"]:
+                            rollouts[name]["phase"] = "Paused"
+                            rollouts[name]["pause_reason"] = "BlueGreenPause"
+
+action BlueGreenSwitchActive:
+    """Switch the active service to the new ReplicaSet (traffic cutover)."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "bluegreen":
+            promoted = False
+            if rollouts[name]["phase"] == "Progressing":
+                if rollouts[name]["auto_promotion"]:
+                    promoted = True
+            if rollouts[name]["phase"] == "Paused":
+                if rollouts[name]["pause_reason"] == "BlueGreenPause":
+                    promoted = True
+            if promoted:
+                if rollouts[name]["canary_rs_ready"]:
+                    pre_ar = name + "-pre-promotion"
+                    pre_ok = True
+                    if pre_ar in analysis_runs:
+                        if analysis_runs[pre_ar]["phase"] != "Successful":
+                            pre_ok = False
+                    if pre_ok:
+                        old_rs = rollouts[name]["active_rs"]
+                        new_rs = rollouts[name]["preview_rs"]
+                        rollouts[name]["active_rs"] = new_rs
+                        rollouts[name]["preview_rs"] = None
+                        rollouts[name]["stable_image"] = rollouts[name]["image"]
+                        rollouts[name]["stable_rs_ready"] = True
+                        rollouts[name]["phase"] = "Healthy"
+                        rollouts[name]["pause_reason"] = None
+                        # Scale down old RS
+                        if old_rs in replica_sets:
+                            replica_sets[old_rs]["replicas"] = 0
+                            replica_sets[old_rs]["available"] = False
+
+action BlueGreenPostPromotionAnalysis:
+    """Start post-promotion analysis after active switch."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "bluegreen":
+            if rollouts[name]["phase"] == "Healthy":
+                ar_name = name + "-post-promotion"
+                if ar_name not in analysis_runs:
+                    analysis_runs[ar_name] = {
+                        "rollout": name,
+                        "phase": "Pending",
+                        "is_background": False,
+                        "measurements_taken": 0,
+                    }
+
+action BlueGreenPostPromotionRollback:
+    """Post-promotion analysis failed — rollback to previous active RS."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "bluegreen":
+            post_ar = name + "-post-promotion"
+            if post_ar in analysis_runs:
+                if analysis_runs[post_ar]["phase"] == "Failed":
+                    # Rollback: swap active back to previous RS
+                    current_active = rollouts[name]["active_rs"]
+                    # Find the old RS
+                    for rs_name in replica_sets:
+                        rs = replica_sets[rs_name]
+                        if rs["rollout"] == name:
+                            if rs_name != current_active:
+                                # Restore old RS
+                                replica_sets[rs_name]["replicas"] = 3
+                                replica_sets[rs_name]["available"] = True
+                                rollouts[name]["active_rs"] = rs_name
+                                rollouts[name]["image"] = rollouts[name]["stable_image"]
+                                rollouts[name]["phase"] = "Degraded"
+                                # Scale down failed RS
+                                replica_sets[current_active]["replicas"] = 0
+                                replica_sets[current_active]["available"] = False
+
+# =============================================================================
+# AnalysisRun Lifecycle
+# =============================================================================
+
+action AnalysisRunStart:
+    """Pending AnalysisRun starts taking measurements."""
+    any ar_name in analysis_runs:
+        if analysis_runs[ar_name]["phase"] == "Pending":
+            analysis_runs[ar_name]["phase"] = "Running"
+
+action AnalysisRunMeasure:
+    """AnalysisRun takes a measurement."""
+    any ar_name in analysis_runs:
+        if analysis_runs[ar_name]["phase"] == "Running":
+            analysis_runs[ar_name]["measurements_taken"] = \
+                analysis_runs[ar_name]["measurements_taken"] + 1
+
+action AnalysisRunComplete:
+    """AnalysisRun reaches a terminal state."""
+    any ar_name in analysis_runs:
+        any outcome in ["Successful", "Failed", "Inconclusive"]:
+            if analysis_runs[ar_name]["phase"] == "Running":
+                if analysis_runs[ar_name]["measurements_taken"] > 0:
+                    analysis_runs[ar_name]["phase"] = outcome
+
+                    rollout_name = analysis_runs[ar_name]["rollout"]
+                    if rollout_name in rollouts:
+                        r = rollouts[rollout_name]
+                        if outcome == "Failed":
+                            if r["phase"] in ("Progressing", "Paused"):
+                                # Abort rollout
+                                rollouts[rollout_name]["phase"] = "Degraded"
+                                rollouts[rollout_name]["pause_reason"] = None
+                                rollouts[rollout_name]["canary_weight"] = 0
+                                # Scale down canary/preview
+                                preview = rollouts[rollout_name]["preview_rs"]
+                                if preview is not None:
+                                    if preview in replica_sets:
+                                        replica_sets[preview]["replicas"] = 0
+                                        replica_sets[preview]["available"] = False
+                                    rollouts[rollout_name]["preview_rs"] = None
+                                    rollouts[rollout_name]["canary_rs_ready"] = False
+                        if outcome == "Inconclusive":
+                            if r["phase"] == "Progressing":
+                                rollouts[rollout_name]["phase"] = "Paused"
+                                rollouts[rollout_name]["pause_reason"] = "InconclusiveAnalysis"
+
+# =============================================================================
+# Background Analysis
+# =============================================================================
+
+action StartBackgroundAnalysis:
+    """Start a background analysis that runs concurrently with canary steps."""
+    any name in rollouts:
+        if rollouts[name]["strategy"] == "canary":
+            if rollouts[name]["phase"] == "Progressing":
+                if not rollouts[name]["has_background_analysis"]:
+                    ar_name = name + "-bg-analysis"
+                    if ar_name not in analysis_runs:
+                        rollouts[name]["has_background_analysis"] = True
+                        rollouts[name]["bg_analysis_status"] = "Running"
+                        analysis_runs[ar_name] = {
+                            "rollout": name,
+                            "phase": "Running",
+                            "is_background": True,
+                            "measurements_taken": 0,
+                        }
+
+# =============================================================================
+# Abort and Recovery
+# =============================================================================
+
+action ManualAbort:
+    """User manually aborts a rollout in progress."""
+    any name in rollouts:
+        if rollouts[name]["phase"] in ("Progressing", "Paused"):
+            rollouts[name]["phase"] = "Degraded"
+            rollouts[name]["pause_reason"] = None
+            rollouts[name]["canary_weight"] = 0
+            # Scale down canary/preview RS
+            preview = rollouts[name]["preview_rs"]
+            if preview is not None:
+                if preview in replica_sets:
+                    replica_sets[preview]["replicas"] = 0
+                    replica_sets[preview]["available"] = False
+                rollouts[name]["preview_rs"] = None
+                rollouts[name]["canary_rs_ready"] = False
+            # Terminate background analysis
+            if rollouts[name]["has_background_analysis"]:
+                rollouts[name]["has_background_analysis"] = False
+                rollouts[name]["bg_analysis_status"] = None
+
+action ManualPromote:
+    """User manually promotes a paused rollout."""
+    any name in rollouts:
+        if rollouts[name]["phase"] == "Paused":
+            if rollouts[name]["pause_reason"] in ("CanaryPauseStep", "BlueGreenPause", "InconclusiveAnalysis"):
+                rollouts[name]["phase"] = "Progressing"
+                rollouts[name]["pause_reason"] = None
+
+action RecoverFromDegraded:
+    """Fix a degraded rollout by updating the spec (new image)."""
+    any name in rollouts:
+        any new_image in ["v2", "v3", "v4"]:
+            if rollouts[name]["phase"] == "Degraded":
+                if rollouts[name]["image"] != new_image:
+                    rollouts[name]["image"] = new_image
+                    rollouts[name]["phase"] = "Progressing"
+                    rollouts[name]["current_step"] = 0
+                    rollouts[name]["canary_weight"] = 0
+                    rollouts[name]["has_background_analysis"] = False
+                    rollouts[name]["bg_analysis_status"] = None
+                    # Create new canary/preview RS
+                    new_rs = name + "-" + new_image
+                    rollouts[name]["preview_rs"] = new_rs
+                    rollouts[name]["canary_rs_ready"] = False
+                    if new_rs not in replica_sets:
+                        replica_sets[new_rs] = {
+                            "rollout": name,
+                            "revision": 3,
+                            "replicas": 0,
+                            "available": False,
+                        }
+
+# =============================================================================
+# Configuration Changes
+# =============================================================================
+
+action SetAutoPromotion:
+    """Toggle auto-promotion for blue-green rollouts."""
+    any name in rollouts:
+        any enabled in [True, False]:
+            if rollouts[name]["strategy"] == "bluegreen":
+                rollouts[name]["auto_promotion"] = enabled
+
+action SetBackgroundAnalysis:
+    """Enable or disable background analysis for canary rollouts."""
+    any name in rollouts:
+        any enabled in [True, False]:
+            if rollouts[name]["strategy"] == "canary":
+                if rollouts[name]["phase"] == "Healthy":
+                    rollouts[name]["has_background_analysis"] = False
+                    rollouts[name]["bg_analysis_status"] = None
+
+action SetTrafficManagement:
+    """Enable or disable traffic management (Istio, ALB, etc.)."""
+    any name in rollouts:
+        any enabled in [True, False]:
+            if rollouts[name]["phase"] == "Healthy":
+                rollouts[name]["has_traffic_mgmt"] = enabled
+
+action ScaleRollout:
+    """Scale the number of replicas for a rollout."""
+    any name in rollouts:
+        any replicas in [1, 3, 5]:
+            if rollouts[name]["phase"] == "Healthy":
+                active = rollouts[name]["active_rs"]
+                if active in replica_sets:
+                    replica_sets[active]["replicas"] = replicas
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion ValidPhases:
+    """Rollout phase is always one of the known values."""
+    valid = {"Healthy", "Progressing", "Paused", "Degraded"}
+    return all(r["phase"] in valid for r in rollouts.values())
+
+always assertion ActiveRSExists:
+    """The active ReplicaSet for every rollout must exist."""
+    return all(
+        r["active_rs"] in replica_sets
+        for r in rollouts.values()
+    )
+
+always assertion ActiveRSScaled:
+    """The active ReplicaSet should have replicas > 0 unless rollout is degraded."""
+    for r in rollouts.values():
+        if r["phase"] != "Degraded":
+            active = r["active_rs"]
+            if active in replica_sets:
+                if replica_sets[active]["replicas"] == 0:
+                    return False
+    return True
+
+always assertion NoTrafficToScaledDownRS:
+    """Canary weight must be 0 when canary RS has no replicas."""
+    for r in rollouts.values():
+        if r["canary_weight"] > 0:
+            preview = r["preview_rs"]
+            if preview is not None:
+                if preview in replica_sets:
+                    if replica_sets[preview]["replicas"] == 0:
+                        return False
+    return True
+
+always assertion AbortCleansUpTraffic:
+    """A degraded rollout must have canary weight at 0."""
+    return all(
+        r["canary_weight"] == 0
+        for r in rollouts.values()
+        if r["phase"] == "Degraded"
+    )
+
+always assertion HealthyMeansStable:
+    """A healthy rollout's image must equal its stable image."""
+    return all(
+        r["image"] == r["stable_image"]
+        for r in rollouts.values()
+        if r["phase"] == "Healthy"
+    )
+
+always assertion ValidPauseReasons:
+    """If paused, must have a valid pause reason. If not paused, no reason."""
+    valid_reasons = {"CanaryPauseStep", "BlueGreenPause", "InconclusiveAnalysis"}
+    for r in rollouts.values():
+        if r["phase"] == "Paused":
+            if r["pause_reason"] not in valid_reasons:
+                return False
+        if r["phase"] != "Paused":
+            if r["pause_reason"] is not None:
+                return False
+    return True
+
+always assertion ValidAnalysisPhases:
+    """AnalysisRun phase is always one of the known values."""
+    valid = {"Pending", "Running", "Successful", "Failed", "Inconclusive"}
+    return all(ar["phase"] in valid for ar in analysis_runs.values())
+
+always assertion AnalysisRunsBelongToExistingRollout:
+    """Non-terminal AnalysisRuns must belong to an existing rollout."""
+    terminal = {"Successful", "Failed", "Inconclusive"}
+    for ar in analysis_runs.values():
+        if ar["phase"] not in terminal:
+            if ar["rollout"] not in rollouts:
+                return False
+    return True
+
+always assertion PreviewRSConsistency:
+    """If preview_rs is set, it must exist in replica_sets."""
+    for r in rollouts.values():
+        if r["preview_rs"] is not None:
+            if r["preview_rs"] not in replica_sets:
+                return False
+    return True

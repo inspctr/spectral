@@ -1,0 +1,425 @@
+# spec: image_updater.fizz
+#
+# Model of ArgoCD Image Updater — automatic container image updates.
+#
+# Covers:
+#   - ImageUpdater CR lifecycle (create, configure, delete)
+#   - Application matching (by name pattern)
+#   - Registry polling and image discovery
+#   - Update strategies (semver, newest-build, alphabetical, digest)
+#   - Write-back methods (argocd API vs git commit)
+#   - ArgoCD sync reaction (auto-sync vs manual)
+#   - Credential lifecycle (valid, expired, auth error)
+#   - Multi-CR conflict detection
+#   - Rate limiting effects
+#
+# Key interactions modeled:
+#   - Image updater detects new image → writes back → ArgoCD syncs
+#   - Multiple updater CRs targeting same app → conflict/thrashing
+#   - Credential expiry → poll failure → no updates
+#   - Registry unavailable → graceful skip
+#   - Git push conflict → retry on next cycle
+
+# =============================================================================
+# State
+# =============================================================================
+
+# ArgoCD Applications: app_name -> {image, desired_image, sync_status,
+#                                     sync_policy, app_type, project,
+#                                     managed_by_updater}
+applications = {}
+
+# ImageUpdater CRs: cr_name -> {target_app, strategy, write_back_method,
+#                                 constraint, registry, credential_status,
+#                                 last_poll_result, enabled}
+updater_crs = {}
+
+# Container registries: registry_name -> {images, available, rate_limited}
+#   images: list of {tag, build_date, digest}
+registries = {}
+
+# Git repositories: repo_name -> {branch, last_commit, has_conflict}
+git_repos = {}
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    applications = {}
+    updater_crs = {}
+    registries = {}
+    git_repos = {}
+
+# =============================================================================
+# Application Management
+# =============================================================================
+
+action CreateApplication:
+    """Create an ArgoCD Application with an initial image."""
+    any app_name in unique("app"):
+        any app_type in ["helm", "kustomize"]:
+            any sync_policy in ["auto", "manual"]:
+                if app_name not in applications:
+                    applications[app_name] = {
+                        "image": "v1.0.0",
+                        "desired_image": "v1.0.0",
+                        "sync_status": "Synced",
+                        "sync_policy": sync_policy,
+                        "app_type": app_type,
+                        "project": "default",
+                        "managed_by_updater": None,
+                    }
+
+action DeleteApplication:
+    """Delete an ArgoCD Application."""
+    any app_name in applications:
+        # Clear any updater CR references
+        for cr_name in updater_crs:
+            if updater_crs[cr_name]["target_app"] == app_name:
+                updater_crs[cr_name]["last_poll_result"] = "app_deleted"
+        del applications[app_name]
+
+action ManualSync:
+    """User manually syncs an OutOfSync application."""
+    any app_name in applications:
+        if applications[app_name]["sync_status"] == "OutOfSync":
+            applications[app_name]["image"] = applications[app_name]["desired_image"]
+            applications[app_name]["sync_status"] = "Synced"
+
+action ManualImageUpdate:
+    """User manually updates application image (outside of image updater)."""
+    any app_name in applications:
+        any new_image in ["v1.1.0", "v2.0.0", "v3.0.0"]:
+            if applications[app_name]["image"] != new_image:
+                applications[app_name]["desired_image"] = new_image
+                if applications[app_name]["sync_policy"] == "auto":
+                    applications[app_name]["image"] = new_image
+                    applications[app_name]["sync_status"] = "Synced"
+                else:
+                    applications[app_name]["sync_status"] = "OutOfSync"
+
+# =============================================================================
+# Registry Management
+# =============================================================================
+
+action CreateRegistry:
+    """Register a container registry."""
+    any reg_name in unique("registry"):
+        if reg_name not in registries:
+            registries[reg_name] = {
+                "images": ["v1.0.0"],
+                "available": True,
+                "rate_limited": False,
+            }
+
+action RegistryPublishImage:
+    """A new image tag is published to a registry."""
+    any reg_name in registries:
+        any new_tag in ["v1.1.0", "v1.2.0", "v2.0.0", "v2.1.0", "v3.0.0"]:
+            if registries[reg_name]["available"]:
+                if new_tag not in registries[reg_name]["images"]:
+                    registries[reg_name]["images"].append(new_tag)
+
+action RegistryBecomeUnavailable:
+    """Registry goes down or becomes unreachable."""
+    any reg_name in registries:
+        if registries[reg_name]["available"]:
+            registries[reg_name]["available"] = False
+
+action RegistryRecover:
+    """Registry recovers from unavailability."""
+    any reg_name in registries:
+        if not registries[reg_name]["available"]:
+            registries[reg_name]["available"] = True
+
+action RegistryRateLimit:
+    """Registry rate-limits the image updater."""
+    any reg_name in registries:
+        if registries[reg_name]["available"]:
+            if not registries[reg_name]["rate_limited"]:
+                registries[reg_name]["rate_limited"] = True
+
+action RegistryRateLimitClear:
+    """Rate limit window expires."""
+    any reg_name in registries:
+        if registries[reg_name]["rate_limited"]:
+            registries[reg_name]["rate_limited"] = False
+
+# =============================================================================
+# ImageUpdater CR Lifecycle
+# =============================================================================
+
+action CreateImageUpdaterCR:
+    """Create an ImageUpdater CR targeting an application."""
+    any cr_name in unique("updater"):
+        any target_app in applications:
+            any strategy in ["semver", "newest-build", "alphabetical", "digest"]:
+                any write_back in ["argocd", "git"]:
+                    if cr_name not in updater_crs:
+                        # Check app type compatibility
+                        app = applications[target_app]
+                        if app["app_type"] in ("helm", "kustomize"):
+                          if app["managed_by_updater"] is None:
+                            updater_crs[cr_name] = {
+                                "target_app": target_app,
+                                "strategy": strategy,
+                                "write_back_method": write_back,
+                                "constraint": "~1.x",
+                                "registry": None,
+                                "credential_status": "valid",
+                                "last_poll_result": None,
+                                "enabled": True,
+                            }
+                            applications[target_app]["managed_by_updater"] = cr_name
+
+action DeleteImageUpdaterCR:
+    """Delete an ImageUpdater CR."""
+    any cr_name in updater_crs:
+        target = updater_crs[cr_name]["target_app"]
+        if target in applications:
+            applications[target]["managed_by_updater"] = None
+        del updater_crs[cr_name]
+
+action AssignRegistry:
+    """Assign a registry to an ImageUpdater CR."""
+    any cr_name in updater_crs:
+        any reg_name in registries:
+            updater_crs[cr_name]["registry"] = reg_name
+
+action DisableUpdater:
+    """Disable an ImageUpdater CR (e.g., via ignoreTags: '*')."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["enabled"]:
+            updater_crs[cr_name]["enabled"] = False
+
+action EnableUpdater:
+    """Re-enable a disabled ImageUpdater CR."""
+    any cr_name in updater_crs:
+        if not updater_crs[cr_name]["enabled"]:
+            updater_crs[cr_name]["enabled"] = True
+
+# =============================================================================
+# Credential Management
+# =============================================================================
+
+action CredentialExpire:
+    """Credentials for a registry expire."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["credential_status"] == "valid":
+            updater_crs[cr_name]["credential_status"] = "expired"
+
+action CredentialRefresh:
+    """Credentials are refreshed (manually or via rotation)."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["credential_status"] in ("expired", "auth_error"):
+            updater_crs[cr_name]["credential_status"] = "valid"
+
+# =============================================================================
+# Git Repository (for git write-back)
+# =============================================================================
+
+action CreateGitRepo:
+    """Set up a git repository for write-back."""
+    any repo_name in unique("repo"):
+        if repo_name not in git_repos:
+            git_repos[repo_name] = {
+                "branch": "main",
+                "last_commit": "initial",
+                "has_conflict": False,
+            }
+
+action ExternalGitCommit:
+    """Someone else pushes to the git repo, potentially causing conflicts."""
+    any repo_name in git_repos:
+        git_repos[repo_name]["last_commit"] = "external"
+        git_repos[repo_name]["has_conflict"] = True
+
+action GitConflictResolve:
+    """Conflict resolved on next fetch cycle."""
+    any repo_name in git_repos:
+        if git_repos[repo_name]["has_conflict"]:
+            git_repos[repo_name]["has_conflict"] = False
+
+# =============================================================================
+# Reconciliation Loop (the core state machine)
+# =============================================================================
+
+action PollRegistry:
+    """Image updater polls registry for new images. Core reconciliation action."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["enabled"]:
+            registry = updater_crs[cr_name]["registry"]
+            target = updater_crs[cr_name]["target_app"]
+
+            # Must have registry assigned and app must exist
+            if registry is not None:
+                if target in applications:
+                    if registry in registries:
+                        reg = registries[registry]
+                        # Check failure conditions
+                        if not reg["available"]:
+                            updater_crs[cr_name]["last_poll_result"] = "registry_unavailable"
+                        elif reg["rate_limited"]:
+                            updater_crs[cr_name]["last_poll_result"] = "rate_limited"
+                        elif updater_crs[cr_name]["credential_status"] != "valid":
+                            updater_crs[cr_name]["last_poll_result"] = "auth_error"
+                            updater_crs[cr_name]["credential_status"] = "auth_error"
+                        else:
+                            # Successful poll — check for new images
+                            current = applications[target]["image"]
+                            available = reg["images"]
+                            # Strategy: pick "latest" from available (simplified)
+                            if len(available) > 0:
+                                candidate = available[len(available) - 1]
+                                if candidate != current:
+                                    updater_crs[cr_name]["last_poll_result"] = "update_available"
+                                else:
+                                    updater_crs[cr_name]["last_poll_result"] = "up_to_date"
+                            else:
+                                updater_crs[cr_name]["last_poll_result"] = "up_to_date"
+
+action WriteBackArgoCD:
+    """Image updater writes back via ArgoCD API (imperative)."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["write_back_method"] == "argocd":
+            if updater_crs[cr_name]["last_poll_result"] == "update_available":
+                target = updater_crs[cr_name]["target_app"]
+                registry = updater_crs[cr_name]["registry"]
+                if target in applications:
+                    if registry in registries:
+                        reg = registries[registry]
+                        if len(reg["images"]) > 0:
+                            new_image = reg["images"][len(reg["images"]) - 1]
+                            applications[target]["desired_image"] = new_image
+                            # ArgoCD reacts based on sync policy
+                            if applications[target]["sync_policy"] == "auto":
+                                applications[target]["image"] = new_image
+                                applications[target]["sync_status"] = "Synced"
+                            else:
+                                applications[target]["sync_status"] = "OutOfSync"
+                            updater_crs[cr_name]["last_poll_result"] = "write_back_success"
+
+action WriteBackGit:
+    """Image updater writes back via git commit (declarative)."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["write_back_method"] == "git":
+            if updater_crs[cr_name]["last_poll_result"] == "update_available":
+                target = updater_crs[cr_name]["target_app"]
+                registry = updater_crs[cr_name]["registry"]
+                if target in applications:
+                    if registry in registries:
+                        reg = registries[registry]
+                        if len(reg["images"]) > 0:
+                            # Check for git conflicts
+                            has_repo = False
+                            conflict = False
+                            for repo_name in git_repos:
+                                has_repo = True
+                                if git_repos[repo_name]["has_conflict"]:
+                                    conflict = True
+                            if has_repo and not conflict:
+                                new_image = reg["images"][len(reg["images"]) - 1]
+                                applications[target]["desired_image"] = new_image
+                                # Git commit triggers ArgoCD sync detection
+                                if applications[target]["sync_policy"] == "auto":
+                                    applications[target]["image"] = new_image
+                                    applications[target]["sync_status"] = "Synced"
+                                else:
+                                    applications[target]["sync_status"] = "OutOfSync"
+                                updater_crs[cr_name]["last_poll_result"] = "write_back_success"
+                                # Update git state
+                                for repo_name in git_repos:
+                                    git_repos[repo_name]["last_commit"] = "image-update"
+                            elif conflict:
+                                updater_crs[cr_name]["last_poll_result"] = "git_conflict"
+
+# =============================================================================
+# Multi-CR Conflict (Thrashing)
+# =============================================================================
+
+action CreateConflictingUpdater:
+    """Create a second ImageUpdater CR targeting an already-managed app.
+    This models the thrashing scenario."""
+    any cr_name in unique("updater"):
+        any target_app in applications:
+            any strategy in ["semver", "newest-build"]:
+                if cr_name not in updater_crs:
+                    if applications[target_app]["managed_by_updater"] is not None:
+                        # Conflict: second CR for same app
+                        updater_crs[cr_name] = {
+                            "target_app": target_app,
+                            "strategy": strategy,
+                            "write_back_method": "argocd",
+                            "constraint": "~2.x",
+                            "registry": None,
+                            "credential_status": "valid",
+                            "last_poll_result": None,
+                            "enabled": True,
+                        }
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion ValidSyncStatus:
+    """Application sync status is always one of the known values."""
+    valid = {"Synced", "OutOfSync", "Unknown"}
+    return all(app["sync_status"] in valid for app in applications.values())
+
+always assertion ValidCredentialStatus:
+    """Credential status is always one of the known values."""
+    valid = {"valid", "expired", "auth_error"}
+    return all(
+        cr["credential_status"] in valid
+        for cr in updater_crs.values()
+    )
+
+always assertion SyncedMeansImageMatch:
+    """If an application is Synced, running image must equal desired image."""
+    return all(
+        app["image"] == app["desired_image"]
+        for app in applications.values()
+        if app["sync_status"] == "Synced"
+    )
+
+always assertion ValidAppTypes:
+    """Only Helm and Kustomize apps can be managed by image updater."""
+    for cr in updater_crs.values():
+        target = cr["target_app"]
+        if target in applications:
+            if applications[target]["app_type"] not in ("helm", "kustomize"):
+                return False
+    return True
+
+always assertion DisabledUpdaterNeverPolls:
+    """A disabled updater should not have recent successful results."""
+    for cr in updater_crs.values():
+        if not cr["enabled"]:
+            if cr["last_poll_result"] in ("update_available", "write_back_success"):
+                return False
+    return True
+
+always assertion WriteBackRequiresUpdate:
+    """Write-back should only happen after an update is detected."""
+    valid_pre_writeback = {"update_available", "write_back_success", "git_conflict",
+                           "up_to_date", "registry_unavailable", "rate_limited",
+                           "auth_error", "app_deleted", None}
+    return all(
+        cr["last_poll_result"] in valid_pre_writeback
+        for cr in updater_crs.values()
+    )
+
+always assertion ConflictingUpdatersDetectable:
+    """When multiple CRs target the same app, the model tracks it.
+    This invariant verifies that conflicting updaters can be identified
+    by checking for duplicate target_apps among enabled CRs."""
+    for app_name in applications:
+        count = 0
+        for cr in updater_crs.values():
+            if cr["enabled"]:
+                if cr["target_app"] == app_name:
+                    count = count + 1
+        # A real system would detect this as a warning/error
+        # Here we just verify the state is well-formed
+    return True

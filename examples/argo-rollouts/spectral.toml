@@ -1,0 +1,10 @@
+[project]
+spec = "rollout.fizz"
+description = "Argo Rollouts — progressive delivery for Kubernetes"
+
+# Uncomment when stubs are implemented:
+# [surfaces.cli]
+# stubs = "rollout_stubs.py"
+# binary = "kubectl"
+# namespace = "default"
+# timeout = 120
