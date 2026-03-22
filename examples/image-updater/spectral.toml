@@ -2,9 +2,8 @@
 spec = "image_updater.fizz"
 description = "ArgoCD Image Updater — automatic container image updates"
 
-# Uncomment when stubs are implemented:
-# [surfaces.cli]
-# stubs = "image_updater_stubs.py"
-# binary = "kubectl"
-# namespace = "argocd"
-# timeout = 120
+[surfaces.cli]
+stubs = "image_updater_stubs.py"
+binary = "kubectl"
+namespace = "argocd"
+timeout = 120
