@@ -550,11 +550,24 @@ def cleanup(
     """
     from spectral.driver.base import ResourceTracker
 
-    # Resolve manifest path
+    # Resolve manifest path and try to infer settings from spectral.toml
     if path.is_file() and path.suffix == ".json":
         manifest_path = path
     elif path.is_dir():
         manifest_path = path / ".spectral-resources.json"
+        # Try to infer binary/namespace from spectral.toml if present
+        toml_path = path / "spectral.toml"
+        if toml_path.exists() and namespace is None:
+            try:
+                config = ProjectConfig.load(path)
+                for sname, sconfig in config.surfaces.items():
+                    if namespace is None and sconfig.params.get("namespace"):
+                        namespace = sconfig.params["namespace"]
+                    if binary == "kubectl" and sconfig.params.get("binary"):
+                        binary = sconfig.params["binary"]
+                    break
+            except Exception:
+                pass
     else:
         console.print(f"[red]Cannot find resource manifest at {path}[/red]")
         raise SystemExit(1)
@@ -572,6 +585,8 @@ def cleanup(
     console.print(f"[bold]Resource manifest:[/bold] {manifest_path}")
     console.print(f"  Run ID: {tracker.run_id}")
     console.print(f"  Resources: {len(tracker)}")
+    if namespace:
+        console.print(f"  Namespace: {namespace}")
 
     # Show what will be deleted
     ns_resources = []

@@ -94,7 +94,7 @@ async def create_application_cli(
     ))
 
     if result.success:
-        driver.tracker.track("application", app_name)
+        driver.tracker.track("application", app_name, driver.config.namespace)
 
     return result
 
@@ -322,7 +322,7 @@ async def credential_refresh_cli(
     ))
 
     if result.success:
-        driver.tracker.track("secret", secret_name)
+        driver.tracker.track("secret", secret_name, driver.config.namespace)
 
     return result
 

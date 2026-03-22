@@ -19,6 +19,14 @@ from spectral.core.results import ActionResult
 from spectral.core.types import Surface
 from spectral.driver import KubectlDriver, action_impl, observe_impl
 
+# Map model image versions to real nginx tags
+_IMAGE_TAGS = {
+    "v1": "1.25",
+    "v2": "1.26",
+    "v3": "1.27",
+    "v4": "1.28",
+}
+
 
 # =============================================================================
 # Rollout Lifecycle
@@ -60,7 +68,7 @@ async def create_rollout_cli(
         f"  labels:\n"
         f"    {run_label[0]}: {run_label[1]}\n"
         f"spec:\n"
-        f"  replicas: 3\n"
+        f"  replicas: 1\n"
         f"  revisionHistoryLimit: 3\n"
         f"  selector:\n"
         f"    matchLabels:\n"
@@ -73,13 +81,13 @@ async def create_rollout_cli(
         f"    spec:\n"
         f"      containers:\n"
         f"        - name: app\n"
-        f"          image: nginx:v1\n"
+        f"          image: nginx:1.25\n"
         f"          ports:\n"
         f"            - containerPort: 80\n"
     ))
 
     if result.success:
-        driver.tracker.track("rollout", name)
+        driver.tracker.track("rollout", name, driver.config.namespace)
 
     return result
 
@@ -95,14 +103,14 @@ async def update_image_cli(
         "spec": {
             "template": {
                 "spec": {
-                    "containers": [{"name": "app", "image": f"nginx:{new_image}"}],
+                    "containers": [{"name": "app", "image": f"nginx:{_IMAGE_TAGS.get(new_image, new_image)}"}],
                 },
             },
         },
     })
     return await driver.run(
         "patch", "rollout", name,
-        "--type=strategic", f"-p={patch}",
+        "--type=merge", f"-p={patch}",
     )
 
 
@@ -117,14 +125,14 @@ async def recover_from_degraded_cli(
         "spec": {
             "template": {
                 "spec": {
-                    "containers": [{"name": "app", "image": f"nginx:{new_image}"}],
+                    "containers": [{"name": "app", "image": f"nginx:{_IMAGE_TAGS.get(new_image, new_image)}"}],
                 },
             },
         },
     })
     return await driver.run(
         "patch", "rollout", name,
-        "--type=strategic", f"-p={patch}",
+        "--type=merge", f"-p={patch}",
     )
 
 
@@ -224,18 +232,25 @@ async def set_traffic_management_cli(
                 },
             },
         })
-    else:
-        patch = json.dumps([
-            {"op": "remove", "path": "/spec/strategy/canary/trafficRouting"},
-        ])
         return await driver.run(
             "patch", "rollout", name,
-            "--type=json", f"-p={patch}",
+            "--type=merge", f"-p={patch}",
         )
-    return await driver.run(
-        "patch", "rollout", name,
-        "--type=merge", f"-p={patch}",
-    )
+    else:
+        # Remove traffic routing — use merge patch with null to clear
+        patch = json.dumps({
+            "spec": {
+                "strategy": {
+                    "canary": {
+                        "trafficRouting": None,
+                    },
+                },
+            },
+        })
+        return await driver.run(
+            "patch", "rollout", name,
+            "--type=merge", f"-p={patch}",
+        )
 
 
 # =============================================================================

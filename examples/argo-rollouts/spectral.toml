@@ -4,6 +4,6 @@ description = "Argo Rollouts — progressive delivery for Kubernetes"
 
 [surfaces.cli]
 stubs = "rollout_stubs.py"
-binary = "kubectl"
+binary = "oc"
 namespace = "argo-rollouts-test"
 timeout = 120
