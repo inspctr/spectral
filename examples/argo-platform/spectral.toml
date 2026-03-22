@@ -1,0 +1,19 @@
+[project]
+spec = "platform.fizz"
+description = "Argo Platform — composed model of GitOps Operator + ArgoCD + Image Updater + Rollouts"
+
+# Uncomment when stubs are implemented:
+# [surfaces.cli]
+# stubs = "platform_stubs.py"
+# binary = "oc"
+# namespace = "openshift-gitops"
+# timeout = 120
+
+# Sub-model: per-ArgoCD-instance configuration
+[sub_models.argocd_config]
+spec = "argocd_config.fizz"
+created_by = "CreateArgoCD"
+destroyed_by = "DeleteArgoCD"
+instance_var = "instance_name"
+ready_when = "argocd_instances[instance_name]['phase'] == 'Available'"
+params = {namespace = "ns"}

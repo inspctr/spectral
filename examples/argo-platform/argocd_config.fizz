@@ -1,0 +1,106 @@
+# spec: argocd_config.fizz
+#
+# Sub-model for per-ArgoCD-instance configuration.
+# Simplified from the full argocd_instance.fizz to focus on
+# settings that affect cross-system interactions.
+#
+# Receives read-only params from parent:
+#   - instance_name: name of this ArgoCD instance
+#   - namespace: namespace where this instance lives
+
+# =============================================================================
+# State
+# =============================================================================
+
+ha_enabled = False
+server_replicas = 1
+notifications_enabled = False
+resource_tracking_method = "label"
+
+# AppProjects
+app_projects = {}
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    ha_enabled = False
+    server_replicas = 1
+    notifications_enabled = False
+    resource_tracking_method = "label"
+    app_projects = {
+        "default": {
+            "source_repos": ["*"],
+            "destinations": ["*"],
+        },
+    }
+
+# =============================================================================
+# Instance Config
+# =============================================================================
+
+action ConfigureHA:
+    """Enable or disable HA mode."""
+    any enabled in [True, False]:
+        ha_enabled = enabled
+        if enabled:
+            server_replicas = 2
+        else:
+            server_replicas = 1
+
+action EnableNotifications:
+    """Toggle notification controller."""
+    any enabled in [True, False]:
+        notifications_enabled = enabled
+
+action SetTrackingMethod:
+    """Set resource tracking method — affects how ArgoCD detects drift."""
+    any method in ["label", "annotation", "annotation+label"]:
+        resource_tracking_method = method
+
+# =============================================================================
+# AppProject Management
+# =============================================================================
+
+action CreateAppProject:
+    """Create an AppProject."""
+    any project_name in unique("project"):
+        if project_name not in app_projects:
+            app_projects[project_name] = {
+                "source_repos": ["*"],
+                "destinations": ["*"],
+            }
+
+action RestrictProjectSources:
+    """Restrict allowed source repos for a project."""
+    any project_name in app_projects:
+        if project_name != "default":
+            any repo in ["https://github.com/org/app1.git", "https://github.com/org/app2.git"]:
+                applications_projects = app_projects[project_name]
+                applications_projects["source_repos"] = [repo]
+
+action DeleteAppProject:
+    """Delete a non-default AppProject."""
+    any project_name in app_projects:
+        if project_name != "default":
+            del app_projects[project_name]
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion DefaultProjectExists:
+    """The default project must always exist."""
+    return "default" in app_projects
+
+always assertion ValidTrackingMethod:
+    """Tracking method is one of the known values."""
+    valid = {"label", "annotation", "annotation+label"}
+    return resource_tracking_method in valid
+
+always assertion HAReplicas:
+    """HA mode requires at least 2 server replicas."""
+    if ha_enabled:
+        return server_replicas >= 2
+    return True

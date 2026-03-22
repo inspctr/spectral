@@ -372,6 +372,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 | `examples/gitops-operator/` | Split model: `operator.fizz` (10 actions, 3 invariants, `unique()` names) + `argocd_instance.fizz` (49 actions, 16 invariants, 6 observables, 5 observe clauses, `unique()` names). Covers: instance config (HA, SSO, RBAC, scaling, notifications, admin), sync windows (allow/deny with manual override), sync options (ServerSideApply, Replace, CreateNamespace, PruneLast, FailOnSharedResource), resource hooks (PreSync/PostSync/SyncFail), ApplicationSets (template-based app generation), health transitions (Healthy, Progressing, Degraded, Suspended), orphaned resources, cascade/non-cascade deletion, multi-source apps, tracking strategies. Split stubs: `operator_stubs.py` (4 stubs) + `argocd_stubs.py` (15 stubs + 1 observer). Sub-model composition wired end-to-end via CLI. |
 | `examples/argo-rollouts/` | `rollout.fizz` (27 actions, 10 invariants). Covers: rollout lifecycle (Healthy/Progressing/Paused/Degraded), canary strategy (setWeight steps, pause steps, inline analysis, promotion), blue-green strategy (preview scale-up, pre/post-promotion analysis, promotion gate, active switch, rollback), AnalysisRun lifecycle (Pending/Running/Successful/Failed/Inconclusive), background analysis, manual abort/promote, recovery from degraded, traffic management, ReplicaSet scaling. BFS: 16,781 states at bound=5. Hypothesis: 118 coverage transitions at 100×20. |
 | `examples/image-updater/` | `image_updater.fizz` (25 actions, 7 invariants). Covers: ImageUpdater CR lifecycle, application matching, registry polling, update strategies (semver/newest-build/alphabetical/digest), write-back methods (ArgoCD API imperative vs git commit declarative), ArgoCD sync reaction (auto/manual), credential lifecycle (valid/expired/auth_error), multi-CR conflict detection (thrashing), rate limiting, git push conflicts. BFS: 31,780 states at bound=4. Hypothesis: 71 coverage transitions at 100×20. |
+| `examples/argo-platform/` | Composed model: `platform.fizz` (29 actions, 10 invariants) + `argocd_config.fizz` sub-model (7 actions, 3 invariants). Models the full Argo platform with cross-system interactions: ArgoCD operator + ArgoCD instances + Image Updater + Rollouts. Applications are the shared nexus. Key cross-system scenarios: image update during active rollout, rollout abort → image updater retry loop, auto-sync + manual promotion gate, operator deletes ArgoCD while rollout in progress, credential expiry during canary. BFS: 70,667 states at bound=6 (all reachable at bound=9). Hypothesis composed: 72 coverage transitions at 100×25. |
 
 ---
 
@@ -414,7 +415,8 @@ spectral/
 │   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator
 ├── examples/gitops-operator/   # Split model: operator.fizz + argocd_instance.fizz + stubs + observer
 ├── examples/argo-rollouts/    # rollout.fizz — progressive delivery (canary + blue-green)
-└── examples/image-updater/    # image_updater.fizz — automatic container image updates
+├── examples/image-updater/    # image_updater.fizz — automatic container image updates
+└── examples/argo-platform/    # Composed: platform.fizz + argocd_config.fizz sub-model
 ```
 
 ---

@@ -1,0 +1,570 @@
+# spec: platform.fizz
+#
+# Composed model of the Argo platform — GitOps Operator + ArgoCD +
+# Image Updater + Rollouts running together on a Kubernetes cluster.
+#
+# The interesting bugs live at system boundaries:
+#   - Image update during active rollout
+#   - Rollout abort → image updater retry loop
+#   - Auto-sync + manual promotion gate conflict
+#   - Operator deletes ArgoCD while rollout in progress
+#   - Credential expiry during canary progression
+#   - Concurrent image updates (v3 arrives while v2 canary is in progress)
+#
+# Applications are the shared nexus — all three systems interact
+# through application state. ArgoCD instance config (HA, SSO, projects)
+# is a sub-model per instance.
+#
+# Nondeterministic choices model external events: new images published,
+# analysis outcomes, user actions, credential expiry, registry failures.
+
+# =============================================================================
+# State
+# =============================================================================
+
+# --- ArgoCD Instances ---
+# name -> {namespace, phase}
+argocd_instances = {}
+
+# --- Applications (shared nexus) ---
+# app_name -> {argocd_instance, image, desired_image, sync_status,
+#              health_status, sync_policy, app_type,
+#              uses_rollout, rollout_strategy, rollout_phase,
+#              rollout_step, rollout_total_steps, canary_weight,
+#              rollout_analysis_status, auto_promotion,
+#              managed_by_updater, previous_image}
+applications = {}
+
+# --- Image Updater ---
+# cr_name -> {target_app, strategy, write_back_method, registry,
+#              credential_status, last_poll_result, enabled}
+updater_crs = {}
+
+# --- Container Registries ---
+# registry_name -> {images, available}
+registries = {}
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    argocd_instances = {}
+    applications = {}
+    updater_crs = {}
+    registries = {}
+
+# =============================================================================
+# ArgoCD Instance Lifecycle
+# =============================================================================
+
+action CreateArgoCD:
+    """Create an ArgoCD instance."""
+    any instance_name in unique("argocd"):
+        any ns in unique("ns"):
+            if instance_name not in argocd_instances:
+                argocd_instances[instance_name] = {
+                    "namespace": ns,
+                    "phase": "Pending",
+                }
+
+action ReconcileArgoCD:
+    """Operator reconciles an ArgoCD instance to Available."""
+    any instance_name in argocd_instances:
+        if argocd_instances[instance_name]["phase"] == "Pending":
+            argocd_instances[instance_name]["phase"] = "Available"
+
+action DeleteArgoCD:
+    """Delete an ArgoCD instance. Orphans its applications."""
+    any instance_name in argocd_instances:
+        # Mark applications as orphaned (health -> Unknown)
+        for app_name in applications:
+            if applications[app_name]["argocd_instance"] == instance_name:
+                applications[app_name]["health_status"] = "Unknown"
+                applications[app_name]["sync_status"] = "Unknown"
+                # If rollout was in progress, it's now orphaned
+                if applications[app_name]["rollout_phase"] == "Progressing":
+                    applications[app_name]["rollout_phase"] = "Degraded"
+                    applications[app_name]["canary_weight"] = 0
+        del argocd_instances[instance_name]
+
+# =============================================================================
+# Application Lifecycle
+# =============================================================================
+
+action CreateApplication:
+    """Create an application under an ArgoCD instance."""
+    any app_name in unique("app"):
+        any argocd in argocd_instances:
+            any app_type in ["helm", "kustomize"]:
+                any sync_policy in ["auto", "manual"]:
+                    any uses_rollout in [True, False]:
+                        if app_name not in applications:
+                            if argocd_instances[argocd]["phase"] == "Available":
+                                strategy = None
+                                if uses_rollout:
+                                    strategy = "canary"
+                                applications[app_name] = {
+                                    "argocd_instance": argocd,
+                                    "image": "v1",
+                                    "desired_image": "v1",
+                                    "sync_status": "Synced",
+                                    "health_status": "Healthy",
+                                    "sync_policy": sync_policy,
+                                    "app_type": app_type,
+                                    "uses_rollout": uses_rollout,
+                                    "rollout_strategy": strategy,
+                                    "rollout_phase": "Healthy" if uses_rollout else None,
+                                    "rollout_step": 0,
+                                    "rollout_total_steps": 3,
+                                    "canary_weight": 0,
+                                    "rollout_analysis_status": None,
+                                    "auto_promotion": True,
+                                    "managed_by_updater": None,
+                                    "previous_image": None,
+                                }
+
+action DeleteApplication:
+    """Delete an application."""
+    any app_name in applications:
+        # Clear updater references
+        for cr_name in updater_crs:
+            if updater_crs[cr_name]["target_app"] == app_name:
+                updater_crs[cr_name]["last_poll_result"] = "app_deleted"
+        del applications[app_name]
+
+action SetRolloutStrategy:
+    """Add or change rollout strategy on an existing application."""
+    any app_name in applications:
+        any strategy in ["canary", "bluegreen"]:
+            app = applications[app_name]
+            if app["health_status"] == "Healthy":
+                if app["rollout_phase"] in (None, "Healthy"):
+                    applications[app_name]["uses_rollout"] = True
+                    applications[app_name]["rollout_strategy"] = strategy
+                    applications[app_name]["rollout_phase"] = "Healthy"
+
+action RemoveRolloutStrategy:
+    """Remove rollout strategy — app goes back to standard Deployment."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["uses_rollout"]:
+            if app["rollout_phase"] == "Healthy":
+                applications[app_name]["uses_rollout"] = False
+                applications[app_name]["rollout_strategy"] = None
+                applications[app_name]["rollout_phase"] = None
+                applications[app_name]["rollout_step"] = 0
+                applications[app_name]["canary_weight"] = 0
+                applications[app_name]["rollout_analysis_status"] = None
+
+action SetAutoPromotion:
+    """Toggle auto-promotion for rollout apps."""
+    any app_name in applications:
+        any enabled in [True, False]:
+            if applications[app_name]["uses_rollout"]:
+                applications[app_name]["auto_promotion"] = enabled
+
+# =============================================================================
+# Registry
+# =============================================================================
+
+action CreateRegistry:
+    """Register a container registry."""
+    any reg_name in unique("registry"):
+        if reg_name not in registries:
+            registries[reg_name] = {
+                "images": ["v1"],
+                "available": True,
+            }
+
+action RegistryPublishImage:
+    """A new image tag is published to a registry."""
+    any reg_name in registries:
+        any new_tag in ["v2", "v3", "v4"]:
+            if registries[reg_name]["available"]:
+                if new_tag not in registries[reg_name]["images"]:
+                    registries[reg_name]["images"].append(new_tag)
+
+action RegistryBecomeUnavailable:
+    """Registry goes down."""
+    any reg_name in registries:
+        if registries[reg_name]["available"]:
+            registries[reg_name]["available"] = False
+
+action RegistryRecover:
+    """Registry recovers."""
+    any reg_name in registries:
+        if not registries[reg_name]["available"]:
+            registries[reg_name]["available"] = True
+
+# =============================================================================
+# Image Updater Controller
+# =============================================================================
+
+action CreateImageUpdaterCR:
+    """Create an ImageUpdater CR targeting an application."""
+    any cr_name in unique("updater"):
+        any target_app in applications:
+            if cr_name not in updater_crs:
+                app = applications[target_app]
+                if app["app_type"] in ("helm", "kustomize"):
+                    if app["managed_by_updater"] is None:
+                        updater_crs[cr_name] = {
+                            "target_app": target_app,
+                            "strategy": "semver",
+                            "write_back_method": "argocd",
+                            "registry": None,
+                            "credential_status": "valid",
+                            "last_poll_result": None,
+                            "enabled": True,
+                        }
+                        applications[target_app]["managed_by_updater"] = cr_name
+
+action DeleteImageUpdaterCR:
+    """Delete an ImageUpdater CR."""
+    any cr_name in updater_crs:
+        target = updater_crs[cr_name]["target_app"]
+        if target in applications:
+            applications[target]["managed_by_updater"] = None
+        del updater_crs[cr_name]
+
+action AssignRegistry:
+    """Assign a registry to an ImageUpdater CR."""
+    any cr_name in updater_crs:
+        any reg_name in registries:
+            updater_crs[cr_name]["registry"] = reg_name
+
+action CredentialExpire:
+    """Credentials for a registry expire."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["credential_status"] == "valid":
+            updater_crs[cr_name]["credential_status"] = "expired"
+
+action CredentialRefresh:
+    """Credentials are refreshed."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["credential_status"] != "valid":
+            updater_crs[cr_name]["credential_status"] = "valid"
+
+# =============================================================================
+# Image Updater Reconciliation (polls → detects → writes back)
+# =============================================================================
+
+action ImageUpdaterPoll:
+    """Image updater polls registry and detects a new image."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["enabled"]:
+            registry = updater_crs[cr_name]["registry"]
+            target = updater_crs[cr_name]["target_app"]
+            if registry is not None:
+                if target in applications:
+                    if registry in registries:
+                        reg = registries[registry]
+                        if not reg["available"]:
+                            updater_crs[cr_name]["last_poll_result"] = "unavailable"
+                        elif updater_crs[cr_name]["credential_status"] != "valid":
+                            updater_crs[cr_name]["last_poll_result"] = "auth_error"
+                        else:
+                            current = applications[target]["desired_image"]
+                            available = reg["images"]
+                            if len(available) > 0:
+                                candidate = available[len(available) - 1]
+                                if candidate != current:
+                                    updater_crs[cr_name]["last_poll_result"] = "update_available"
+                                else:
+                                    updater_crs[cr_name]["last_poll_result"] = "up_to_date"
+
+action ImageUpdaterWriteBack:
+    """Image updater writes back the new image to the ArgoCD Application.
+    This is the key cross-system interaction — it may trigger a rollout."""
+    any cr_name in updater_crs:
+        if updater_crs[cr_name]["last_poll_result"] == "update_available":
+            target = updater_crs[cr_name]["target_app"]
+            registry = updater_crs[cr_name]["registry"]
+            if target in applications:
+                if registry in registries:
+                    reg = registries[registry]
+                    if len(reg["images"]) > 0:
+                        new_image = reg["images"][len(reg["images"]) - 1]
+                        applications[target]["desired_image"] = new_image
+
+                        # ArgoCD detects the change
+                        if applications[target]["sync_policy"] == "auto":
+                            # Auto-sync: ArgoCD will sync immediately
+                            # But if a rollout is in progress, this is a
+                            # concurrent update — the interesting scenario!
+                            applications[target]["sync_status"] = "OutOfSync"
+                        else:
+                            applications[target]["sync_status"] = "OutOfSync"
+
+                        updater_crs[cr_name]["last_poll_result"] = "written_back"
+
+# =============================================================================
+# ArgoCD Sync (the gateway between image updates and rollouts)
+# =============================================================================
+
+action ArgoCDAutoSync:
+    """ArgoCD auto-sync detects OutOfSync and triggers a sync.
+    If the app uses a Rollout, this starts progressive delivery."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["sync_policy"] == "auto":
+            if app["sync_status"] == "OutOfSync":
+                argocd = app["argocd_instance"]
+                if argocd in argocd_instances:
+                    if argocd_instances[argocd]["phase"] == "Available":
+                        if app["uses_rollout"]:
+                            # Start rollout progression
+                            if app["rollout_phase"] == "Healthy":
+                                # Normal case: start new rollout
+                                applications[app_name]["previous_image"] = app["image"]
+                                applications[app_name]["rollout_phase"] = "Progressing"
+                                applications[app_name]["rollout_step"] = 0
+                                applications[app_name]["canary_weight"] = 0
+                                applications[app_name]["health_status"] = "Progressing"
+                                applications[app_name]["sync_status"] = "Synced"
+                                applications[app_name]["rollout_analysis_status"] = None
+                            elif app["rollout_phase"] == "Progressing":
+                                # ** KEY INTERACTION: new image during active rollout **
+                                # Rollout controller restarts with the new image
+                                applications[app_name]["previous_image"] = app["image"]
+                                applications[app_name]["rollout_step"] = 0
+                                applications[app_name]["canary_weight"] = 0
+                                applications[app_name]["sync_status"] = "Synced"
+                                applications[app_name]["rollout_analysis_status"] = None
+                            elif app["rollout_phase"] == "Paused":
+                                # ** KEY INTERACTION: new image while paused **
+                                # Restart rollout with new image
+                                applications[app_name]["previous_image"] = app["image"]
+                                applications[app_name]["rollout_phase"] = "Progressing"
+                                applications[app_name]["rollout_step"] = 0
+                                applications[app_name]["canary_weight"] = 0
+                                applications[app_name]["sync_status"] = "Synced"
+                                applications[app_name]["rollout_analysis_status"] = None
+                            elif app["rollout_phase"] == "Degraded":
+                                # ** KEY INTERACTION: new image after abort **
+                                # This recovers from degraded — new rollout starts
+                                applications[app_name]["previous_image"] = app["image"]
+                                applications[app_name]["rollout_phase"] = "Progressing"
+                                applications[app_name]["rollout_step"] = 0
+                                applications[app_name]["canary_weight"] = 0
+                                applications[app_name]["health_status"] = "Progressing"
+                                applications[app_name]["sync_status"] = "Synced"
+                                applications[app_name]["rollout_analysis_status"] = None
+                        else:
+                            # Standard deployment: sync completes immediately
+                            applications[app_name]["image"] = app["desired_image"]
+                            applications[app_name]["sync_status"] = "Synced"
+                            applications[app_name]["health_status"] = "Healthy"
+
+action ArgoCDManualSync:
+    """User manually syncs an OutOfSync application."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["sync_status"] == "OutOfSync":
+            argocd = app["argocd_instance"]
+            if argocd in argocd_instances:
+                if argocd_instances[argocd]["phase"] == "Available":
+                    if app["uses_rollout"]:
+                        if app["rollout_phase"] in ("Healthy", "Degraded"):
+                            applications[app_name]["previous_image"] = app["image"]
+                            applications[app_name]["rollout_phase"] = "Progressing"
+                            applications[app_name]["rollout_step"] = 0
+                            applications[app_name]["canary_weight"] = 0
+                            applications[app_name]["health_status"] = "Progressing"
+                            applications[app_name]["sync_status"] = "Synced"
+                            applications[app_name]["rollout_analysis_status"] = None
+                    else:
+                        applications[app_name]["image"] = app["desired_image"]
+                        applications[app_name]["sync_status"] = "Synced"
+                        applications[app_name]["health_status"] = "Healthy"
+
+# =============================================================================
+# Rollout Progression (canary steps within the platform context)
+# =============================================================================
+
+action RolloutSetWeight:
+    """Canary rollout: advance to next weight step."""
+    any app_name in applications:
+        any weight in [25, 50, 75, 100]:
+            app = applications[app_name]
+            if app["uses_rollout"]:
+                if app["rollout_phase"] == "Progressing":
+                    if app["rollout_strategy"] == "canary":
+                        step = app["rollout_step"]
+                        if step < app["rollout_total_steps"]:
+                            applications[app_name]["canary_weight"] = weight
+                            applications[app_name]["rollout_step"] = step + 1
+
+action RolloutPause:
+    """Rollout reaches a pause step or promotion gate."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["uses_rollout"]:
+            if app["rollout_phase"] == "Progressing":
+                step = app["rollout_step"]
+                if step < app["rollout_total_steps"]:
+                    applications[app_name]["rollout_phase"] = "Paused"
+                    applications[app_name]["health_status"] = "Suspended"
+                    applications[app_name]["rollout_step"] = step + 1
+
+action RolloutResume:
+    """User promotes / timed pause expires — resume rollout."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["uses_rollout"]:
+            if app["rollout_phase"] == "Paused":
+                applications[app_name]["rollout_phase"] = "Progressing"
+                applications[app_name]["health_status"] = "Progressing"
+
+action RolloutRunAnalysis:
+    """Start an inline analysis step during rollout."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["uses_rollout"]:
+            if app["rollout_phase"] == "Progressing":
+                if app["rollout_analysis_status"] is None:
+                    step = app["rollout_step"]
+                    if step < app["rollout_total_steps"]:
+                        applications[app_name]["rollout_analysis_status"] = "Running"
+                        applications[app_name]["rollout_step"] = step + 1
+
+action RolloutAnalysisComplete:
+    """Analysis finishes with an outcome. Cross-system effects follow."""
+    any app_name in applications:
+        any outcome in ["Successful", "Failed", "Inconclusive"]:
+            app = applications[app_name]
+            if app["uses_rollout"]:
+                if app["rollout_analysis_status"] == "Running":
+                    applications[app_name]["rollout_analysis_status"] = outcome
+                    if outcome == "Successful":
+                        # Analysis passed — continue
+                        applications[app_name]["rollout_analysis_status"] = None
+                    elif outcome == "Failed":
+                        # ** KEY INTERACTION: analysis failure → abort **
+                        # Rollout aborts, canary weight goes to 0,
+                        # image reverts to previous, health → Degraded
+                        applications[app_name]["rollout_phase"] = "Degraded"
+                        applications[app_name]["canary_weight"] = 0
+                        applications[app_name]["health_status"] = "Degraded"
+                        # Revert desired_image to previous (stable)
+                        prev = app["previous_image"]
+                        if prev is not None:
+                            applications[app_name]["image"] = prev
+                            applications[app_name]["desired_image"] = prev
+                        # ** Image updater will see the reverted image on
+                        # ** next poll and may try to push the failed
+                        # ** version again! This is a real issue.
+                    elif outcome == "Inconclusive":
+                        # Pause for human decision
+                        applications[app_name]["rollout_phase"] = "Paused"
+                        applications[app_name]["health_status"] = "Suspended"
+
+action RolloutPromote:
+    """Rollout completes all steps — promote canary to stable."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["uses_rollout"]:
+            if app["rollout_phase"] == "Progressing":
+                step = app["rollout_step"]
+                if step >= app["rollout_total_steps"]:
+                    if app["rollout_analysis_status"] is None:
+                        # Promotion: new image becomes stable
+                        applications[app_name]["image"] = app["desired_image"]
+                        applications[app_name]["rollout_phase"] = "Healthy"
+                        applications[app_name]["canary_weight"] = 0
+                        applications[app_name]["health_status"] = "Healthy"
+                        applications[app_name]["previous_image"] = None
+
+action RolloutManualAbort:
+    """User manually aborts a rollout in progress."""
+    any app_name in applications:
+        app = applications[app_name]
+        if app["uses_rollout"]:
+            if app["rollout_phase"] in ("Progressing", "Paused"):
+                applications[app_name]["rollout_phase"] = "Degraded"
+                applications[app_name]["canary_weight"] = 0
+                applications[app_name]["health_status"] = "Degraded"
+                applications[app_name]["rollout_analysis_status"] = None
+                # Revert to previous image
+                prev = app["previous_image"]
+                if prev is not None:
+                    applications[app_name]["image"] = prev
+                    applications[app_name]["desired_image"] = prev
+
+# =============================================================================
+# Invariants — cross-system properties
+# =============================================================================
+
+always assertion ValidSyncStatus:
+    """Sync status is always a known value."""
+    valid = {"Synced", "OutOfSync", "Unknown"}
+    return all(app["sync_status"] in valid for app in applications.values())
+
+always assertion ValidHealthStatus:
+    """Health status is always a known value."""
+    valid = {"Healthy", "Progressing", "Degraded", "Suspended", "Unknown"}
+    return all(app["health_status"] in valid for app in applications.values())
+
+always assertion ValidRolloutPhase:
+    """Rollout phase is valid (or None for non-rollout apps)."""
+    valid = {"Healthy", "Progressing", "Paused", "Degraded", None}
+    return all(app["rollout_phase"] in valid for app in applications.values())
+
+always assertion SyncedNonRolloutImageMatch:
+    """For non-rollout apps, Synced means running image matches desired."""
+    for app in applications.values():
+        if not app["uses_rollout"]:
+            if app["sync_status"] == "Synced":
+                if app["image"] != app["desired_image"]:
+                    return False
+    return True
+
+always assertion HealthyRolloutImageMatch:
+    """For rollout apps, Healthy means running image matches desired."""
+    for app in applications.values():
+        if app["uses_rollout"]:
+            if app["rollout_phase"] == "Healthy":
+                if app["image"] != app["desired_image"]:
+                    return False
+    return True
+
+always assertion DegradedRolloutNoTraffic:
+    """A degraded rollout must have canary weight at 0."""
+    return all(
+        app["canary_weight"] == 0
+        for app in applications.values()
+        if app.get("rollout_phase") == "Degraded"
+    )
+
+always assertion CanaryWeightOnlyDuringProgressing:
+    """Canary weight > 0 only when rollout is Progressing."""
+    for app in applications.values():
+        if app["canary_weight"] > 0:
+            if app["rollout_phase"] != "Progressing":
+                return False
+    return True
+
+always assertion OrphanedAppDetectable:
+    """If an app's ArgoCD instance doesn't exist, health should be Unknown."""
+    for app in applications.values():
+        if app["argocd_instance"] not in argocd_instances:
+            if app["health_status"] not in ("Unknown", "Degraded"):
+                return False
+    return True
+
+always assertion AnalysisOnlyDuringRollout:
+    """Analysis can only be Running during an active rollout."""
+    for app in applications.values():
+        if app["rollout_analysis_status"] == "Running":
+            if app["rollout_phase"] != "Progressing":
+                return False
+    return True
+
+always assertion UpdaterTargetsExistOrMarked:
+    """Updater CRs targeting deleted apps must have last_poll_result set."""
+    for cr in updater_crs.values():
+        if cr["target_app"] not in applications:
+            if cr["last_poll_result"] != "app_deleted":
+                return False
+    return True
