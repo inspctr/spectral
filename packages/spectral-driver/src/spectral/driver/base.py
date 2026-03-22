@@ -1,12 +1,14 @@
 """Core abstractions for the driver framework.
 
-Defines the Driver protocol, DriverRegistry, ObservedState, and configuration
-types. All surface-specific drivers implement the Driver protocol.
+Defines the Driver protocol, DriverRegistry, ObservedState, ResourceTracker,
+and configuration types. All surface-specific drivers implement the Driver
+protocol.
 """
 
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
@@ -69,6 +71,75 @@ class KubeConfig(DriverConfig):
             timeout=params.get("timeout", 60),
             params=params,
         )
+
+
+@dataclass
+class TrackedResource:
+    """A Kubernetes resource created during a test run."""
+
+    kind: str
+    name: str
+    namespace: str | None = None
+
+    @property
+    def ref(self) -> str:
+        """Return a kubectl-style resource reference like 'rollout/my-rollout'."""
+        return f"{self.kind}/{self.name}"
+
+
+class ResourceTracker:
+    """Tracks Kubernetes resources created during a test run for cleanup.
+
+    Stubs call `tracker.track("rollout", name)` after creating objects.
+    At the end of the run, `cleanup()` deletes all tracked resources in
+    reverse creation order.
+
+    Resources are also labeled with a run ID so they can be cleaned up
+    by label selector as a fallback (e.g. after a crash).
+    """
+
+    def __init__(self, run_id: str | None = None) -> None:
+        self.run_id = run_id or uuid.uuid4().hex[:8]
+        self._resources: list[TrackedResource] = []
+        self._seen: set[tuple[str, str, str | None]] = set()
+
+    @property
+    def label(self) -> str:
+        """The label applied to all tracked resources."""
+        return f"spectral.io/run={self.run_id}"
+
+    @property
+    def label_selector(self) -> str:
+        """Label selector to find all resources from this run."""
+        return f"spectral.io/run={self.run_id}"
+
+    def track(self, kind: str, name: str, namespace: str | None = None) -> None:
+        """Record a resource for later cleanup.
+
+        Deduplicates — tracking the same resource twice is a no-op.
+        """
+        key = (kind, name, namespace)
+        if key not in self._seen:
+            self._seen.add(key)
+            self._resources.append(TrackedResource(kind=kind, name=name, namespace=namespace))
+
+    @property
+    def resources(self) -> list[TrackedResource]:
+        """All tracked resources in creation order."""
+        return list(self._resources)
+
+    @property
+    def resources_reversed(self) -> list[TrackedResource]:
+        """All tracked resources in reverse creation order (for cleanup)."""
+        return list(reversed(self._resources))
+
+    def clear(self) -> None:
+        """Clear all tracked resources."""
+        self._resources.clear()
+        self._seen.clear()
+
+    def __len__(self) -> int:
+        return len(self._resources)
 
 
 class Driver(Protocol):

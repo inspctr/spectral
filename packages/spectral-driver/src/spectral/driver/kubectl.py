@@ -57,8 +57,11 @@ class KubectlDriver:
     """
 
     def __init__(self, config: KubeConfig | None = None) -> None:
+        from spectral.driver.base import ResourceTracker
+
         self.config = config or KubeConfig()
         self._command_log: list[CommandRecord] = []
+        self.tracker: ResourceTracker = ResourceTracker()
 
     @property
     def command_log(self) -> list[CommandRecord]:

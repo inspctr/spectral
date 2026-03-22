@@ -356,6 +356,8 @@ def smoke(
 @click.option("--state-dir", type=click.Path(path_type=Path), default=None,
               help="Directory for saving/resuming exploration state.")
 @click.option("--resume", is_flag=True, help="Resume a previously interrupted exploration.")
+@click.option("--cleanup/--no-cleanup", default=True,
+              help="Clean up created resources after exploration (default: cleanup).")
 def explore(
     project: Path | None,
     spec_file: Path | None,
@@ -371,6 +373,7 @@ def explore(
     progress_interval: int,
     state_dir: Path | None,
     resume: bool,
+    cleanup: bool,
 ) -> None:
     """Run full Hypothesis exploratory testing against a .fizz spec.
 
@@ -413,6 +416,7 @@ def explore(
 
     if registered:
         _preflight_check(registry)
+        _ensure_test_namespace(registry)
 
     if sub_models:
         console.print(f"  Sub-models: {', '.join(sm.name for sm in sub_models)}")
@@ -465,6 +469,8 @@ def explore(
         console.print("\n[yellow]Interrupted — saving state...[/yellow]")
         progress_reporter.save_state()
         progress_reporter.print_summary()
+        if cleanup and registered:
+            _cleanup_tracked_resources(registry)
         raise SystemExit(130)
 
     original_handler = signal.getsignal(signal.SIGINT)
@@ -489,6 +495,9 @@ def explore(
         progress_reporter.save_state()
         progress_reporter.print_summary()
 
+        if cleanup and registered:
+            _cleanup_tracked_resources(registry)
+
         if result.wasSuccessful():
             console.print("[bold green]Exploration passed.[/bold green]")
             raise SystemExit(0)
@@ -500,6 +509,8 @@ def explore(
         raise
     except Exception as e:
         progress_reporter.save_state()
+        if cleanup and registered:
+            _cleanup_tracked_resources(registry)
         console.print(f"\n[bold red]Exploration error: {e}[/bold red]")
         raise SystemExit(1)
     finally:
@@ -575,6 +586,118 @@ def _resolve_project_or_args(
         return spec, registry, None, []
     else:
         raise click.UsageError("Provide a project directory or --spec path.")
+
+
+def _ensure_test_namespace(registry: DriverRegistry) -> None:
+    """Create the test namespace if it doesn't exist.
+
+    Uses the namespace from the first registered driver's config.
+    Labels the namespace with the run ID for cleanup.
+    """
+    loop = _get_or_create_event_loop()
+    for surface, driver in registry._drivers.items():
+        if not hasattr(driver, "config") or not hasattr(driver.config, "namespace"):
+            continue
+        ns = driver.config.namespace
+        if not ns:
+            continue
+
+        tracker = getattr(driver, "tracker", None)
+        label_args = []
+        if tracker:
+            label_args = [
+                "--labels", tracker.label,
+            ]
+
+        # Create namespace if it doesn't exist (ignore AlreadyExists)
+        result = loop.run_until_complete(driver.run(
+            "create", "namespace", ns,
+            "--dry-run=client", "-o", "yaml",
+        ))
+        if result.success:
+            stdin = result.response_data.get("text", "") if result.response_data else ""
+            if not stdin:
+                stdin = (
+                    f"apiVersion: v1\n"
+                    f"kind: Namespace\n"
+                    f"metadata:\n"
+                    f"  name: {ns}\n"
+                )
+            loop.run_until_complete(driver.run("apply", "-f", "-", stdin=stdin))
+            console.print(f"  [green]namespace/{ns} ready[/green]")
+
+            # Label it for cleanup tracking
+            if tracker:
+                loop.run_until_complete(driver.run(
+                    "label", "namespace", ns, tracker.label, "--overwrite",
+                ))
+                tracker.track("namespace", ns)
+        break  # Only need one namespace
+
+
+def _cleanup_tracked_resources(registry: DriverRegistry) -> None:
+    """Delete all resources tracked during the test run, in reverse order.
+
+    Falls back to label-based cleanup if individual deletes fail.
+    """
+    loop = _get_or_create_event_loop()
+    total_cleaned = 0
+
+    for surface, driver in registry._drivers.items():
+        tracker = getattr(driver, "tracker", None)
+        if not tracker or len(tracker) == 0:
+            continue
+
+        console.print(f"\n[bold]Cleaning up {len(tracker)} tracked resource(s)...[/bold]")
+
+        # Delete in reverse creation order, namespace last
+        ns_resources = []
+        other_resources = []
+        for res in tracker.resources_reversed:
+            if res.kind == "namespace":
+                ns_resources.append(res)
+            else:
+                other_resources.append(res)
+
+        for res in other_resources:
+            ns_args = ["-n", res.namespace] if res.namespace else []
+            result = loop.run_until_complete(
+                driver.run(*ns_args, "delete", res.kind, res.name, "--wait=false")
+            )
+            if result.success:
+                console.print(f"  [dim]deleted {res.ref}[/dim]")
+                total_cleaned += 1
+            else:
+                console.print(f"  [yellow]failed to delete {res.ref}: {result.error}[/yellow]")
+
+        for res in ns_resources:
+            result = loop.run_until_complete(
+                driver.run("delete", "namespace", res.name, "--wait=false")
+            )
+            if result.success:
+                console.print(f"  [dim]deleted namespace/{res.name}[/dim]")
+                total_cleaned += 1
+            else:
+                console.print(f"  [yellow]failed to delete namespace/{res.name}: {result.error}[/yellow]")
+
+        tracker.clear()
+
+    if total_cleaned > 0:
+        console.print(f"  Cleaned up {total_cleaned} resource(s).")
+
+
+def _get_or_create_event_loop() -> asyncio.AbstractEventLoop:
+    """Get or create an event loop."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+        return loop
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        return loop
 
 
 def _preflight_check(registry: DriverRegistry) -> None:

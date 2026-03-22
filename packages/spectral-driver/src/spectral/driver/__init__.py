@@ -8,6 +8,8 @@ from spectral.driver.base import (
     DriverRegistry,
     KubeConfig,
     ObservedState,
+    ResourceTracker,
+    TrackedResource,
 )
 from spectral.driver.decorators import action_impl, observe_impl
 from spectral.driver.kubectl import KubectlDriver
@@ -21,8 +23,10 @@ __all__ = [
     "KubeConfig",
     "KubectlDriver",
     "ObservedState",
+    "ResourceTracker",
     "SnapshotStore",
     "Surface",
+    "TrackedResource",
     "action_impl",
     "observe_impl",
 ]

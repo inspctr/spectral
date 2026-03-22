@@ -11,6 +11,7 @@ from spectral.driver.base import (
     DriverRegistry,
     KubeConfig,
     ObservedState,
+    ResourceTracker,
 )
 
 
@@ -158,3 +159,46 @@ class TestKubeConfig:
         )
         assert config.namespace == "test-ns"
         assert config.context == "kind-test"
+
+
+class TestResourceTracker:
+    def test_track_and_list(self) -> None:
+        t = ResourceTracker(run_id="test123")
+        t.track("rollout", "my-rollout", "test-ns")
+        t.track("service", "my-svc", "test-ns")
+        assert len(t) == 2
+        assert t.resources[0].kind == "rollout"
+        assert t.resources[0].name == "my-rollout"
+        assert t.resources[0].namespace == "test-ns"
+        assert t.resources[0].ref == "rollout/my-rollout"
+
+    def test_deduplication(self) -> None:
+        t = ResourceTracker()
+        t.track("rollout", "r1", "ns")
+        t.track("rollout", "r1", "ns")
+        assert len(t) == 1
+
+    def test_reverse_order(self) -> None:
+        t = ResourceTracker()
+        t.track("namespace", "test-ns")
+        t.track("rollout", "r1", "test-ns")
+        t.track("rollout", "r2", "test-ns")
+        rev = t.resources_reversed
+        assert rev[0].name == "r2"
+        assert rev[1].name == "r1"
+        assert rev[2].name == "test-ns"
+
+    def test_label(self) -> None:
+        t = ResourceTracker(run_id="abc123")
+        assert t.label == "spectral.io/run=abc123"
+        assert t.label_selector == "spectral.io/run=abc123"
+
+    def test_clear(self) -> None:
+        t = ResourceTracker()
+        t.track("rollout", "r1")
+        assert len(t) == 1
+        t.clear()
+        assert len(t) == 0
+        # Can re-add after clear
+        t.track("rollout", "r1")
+        assert len(t) == 1
