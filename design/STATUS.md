@@ -88,12 +88,12 @@ possible. `unique()` domains are substituted with finite pools during BFS.
 | Module | Status | Description |
 |--------|--------|-------------|
 | `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses. Resets unique counters per test run. Optional `coverage_guided=True` records (action, state-region) transitions and feeds coverage metrics to `hypothesis.target()` |
-| `coverage.py` | Done | Coverage tracker for guided exploration. `abstract_state()` reduces model state to coarse-grained regions (bool values, int sign buckets, collection cardinality buckets). `CoverageTracker` tracks per-case and global (action, region) pairs. Reports `case_coverage`, `new_coverage`, and `total_coverage` for Hypothesis targeting |
+| `coverage.py` | Done | Coverage tracker for guided exploration. `abstract_state()` reduces model state to coarse-grained regions (bool values, int sign buckets, collection cardinality buckets). `CoverageTracker` tracks per-case and global (action, region) pairs with JSON save/load persistence. `ExplorationProgress` tracks examples, steps, action counts, errors with periodic console reporting, state persistence for suspend/resume |
 | `model.py` | Done | Model state tracker with sub-model support: `ModelState` (initialize, apply_action, check_invariants, notify_sub_models, check_all_invariants), `SubModelInstance` (per-instance state with param injection), `SubModelManager` (instance lifecycle, ready_when gating, param_mapping, cross-instance invariant checking) |
 | `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains. `unique()` → counter-based strategy producing `prefix-0`, `prefix-1`, etc. Thread-safe counters reset per test run |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
 | `validation.py` | Done | Stub parameter validation against spec, roundtrip classification (full/partial/model_only), roundtrip filtering by executability |
-| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Loads sub-models from spectral.toml. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands`, `--model-only`, `--coverage` |
+| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Loads sub-models from spectral.toml. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands`, `--model-only`, `--coverage`, `--progress-interval`, `--state-dir`, `--resume`. Ctrl+C graceful interruption with state persistence |
 
 ### spectral-modeler (Doc → Model)
 
@@ -333,7 +333,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 ## Test Suite
 
-246 tests, all passing.
+254 tests, all passing.
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
@@ -350,7 +350,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 | `tests/unit/test_explorer/test_strategies.py` | 12 | Static/dynamic domain splitting, unique() counter strategy |
 | `tests/unit/test_explorer/test_model.py` | 18 | Model state, sub-model instances, sub-model managers, lifecycle notifications |
 | `tests/unit/test_explorer/test_builder.py` | 12 | Hypothesis state machine runs, violation detection, observation pass/fail/skip, unique() unbounded growth |
-| `tests/unit/test_explorer/test_coverage.py` | 17 | State abstraction, coverage tracker, coverage-guided builder integration |
+| `tests/unit/test_explorer/test_coverage.py` | 25 | State abstraction, coverage tracker, save/load persistence, ExplorationProgress tracking, coverage-guided builder integration |
 | `tests/unit/test_explorer/test_roundtrips.py` | 9 | Roundtrip extraction from counter and gitops specs |
 | `tests/unit/test_explorer/test_validation.py` | 15 | Stub validation, roundtrip classification, filtering |
 
@@ -410,7 +410,7 @@ spectral/
 │   ├── unit/test_core/         # 20 tests
 │   ├── unit/test_checker/      # 91 tests
 │   ├── unit/test_driver/       # 54 tests
-│   ├── unit/test_explorer/     # 83 tests
+│   ├── unit/test_explorer/     # 91 tests
 │   ├── integration/            # Empty
 │   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator
 ├── examples/gitops-operator/   # Split model: operator.fizz + argocd_instance.fizz + stubs + observer

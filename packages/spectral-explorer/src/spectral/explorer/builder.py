@@ -57,7 +57,7 @@ def _get_event_loop() -> asyncio.AbstractEventLoop:
         asyncio.set_event_loop(loop)
         return loop
 from spectral.driver.base import DriverRegistry
-from spectral.explorer.coverage import CoverageTracker
+from spectral.explorer.coverage import CoverageTracker, ExplorationProgress
 from spectral.explorer.model import ModelState, SubModelManager
 from spectral.explorer.strategies import is_static_domain, nondets_to_strategies, _reset_unique_counters
 
@@ -190,6 +190,7 @@ def build_state_machine(
     surfaces: list[Surface] | None = None,
     sub_models: list[SubModelSpec] | None = None,
     coverage_guided: bool = False,
+    progress: ExplorationProgress | None = None,
 ) -> type[RuleBasedStateMachine]:
     """Build a Hypothesis RuleBasedStateMachine from a .fizz spec.
 
@@ -200,6 +201,7 @@ def build_state_machine(
         sub_models: Sub-model configurations to flatten into the state machine.
         coverage_guided: If True, use hypothesis.target() to maximize
             state-transition coverage across test cases.
+        progress: Optional progress reporter for live stats during exploration.
 
     Returns:
         A RuleBasedStateMachine subclass ready for Hypothesis to run.
@@ -224,9 +226,12 @@ def build_state_machine(
         self._surfaces = surfaces
         self._step_count = 0
         self._coverage = tracker
+        self._progress = progress
 
         if tracker is not None:
             tracker.reset_case()
+        if progress is not None:
+            progress.on_case_start()
 
         # Set up sub-model managers
         for sm in sub_models:
@@ -333,6 +338,10 @@ def build_state_machine(
                 pass  # target() errors shouldn't break teardown
             self._coverage.commit_case()
 
+        # Report progress
+        if self._progress is not None:
+            self._progress.on_case_end()
+
         try:
             loop = _get_event_loop()
             if loop.is_closed():
@@ -350,6 +359,7 @@ def build_state_machine(
     class_name = f"SpectralExplorer_{content_hash}"
     cls = type(class_name, (RuleBasedStateMachine,), attrs)
     cls._spectral_coverage = tracker  # type: ignore[attr-defined]
+    cls._spectral_progress = progress  # type: ignore[attr-defined]
     return cls
 
 
@@ -393,9 +403,11 @@ def _make_parent_rule(
         self._model.apply_action(action.name, kwargs)
         self._step_count += 1
 
-        # Record coverage
+        # Record coverage and progress
         if self._coverage is not None:
             self._coverage.record(action.name, self._model._state)
+        if self._progress is not None:
+            self._progress.on_action(action.name)
 
         # Notify sub-models of lifecycle events
         if triggers_lifecycle:
@@ -474,9 +486,12 @@ def _make_sub_model_rule(
         instance.apply_action(action.name, kwargs)
         self._step_count += 1
 
-        # Record coverage (use sub-model-qualified action name + instance state)
+        # Record coverage and progress (use sub-model-qualified action name)
+        qualified_name = f"{sm_name}__{action.name}"
         if self._coverage is not None:
-            self._coverage.record(f"{sm_name}__{action.name}", instance._state)
+            self._coverage.record(qualified_name, instance._state)
+        if self._progress is not None:
+            self._progress.on_action(qualified_name)
 
         # Execute through real system
         # Sub-model stubs may need instance context — pass instance params
@@ -648,10 +663,11 @@ def _make_invariant(inv_name: str, include_sub_models: bool = False) -> Any:
             violation = self._model.check_invariants()
         if violation is not None:
             state = self._model.state
-            raise AssertionError(
-                f"Invariant '{violation}' violated after {self._step_count} steps.\n"
-                f"Model state: {state}"
-            )
+            msg = (f"Invariant '{violation}' violated after {self._step_count} steps.\n"
+                   f"Model state: {state}")
+            if self._progress is not None:
+                self._progress.on_error(f"Invariant '{violation}' at step {self._step_count}")
+            raise AssertionError(msg)
 
     check.__name__ = f"check_{inv_name}"
     check.__qualname__ = f"check_{inv_name}"

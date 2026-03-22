@@ -1,13 +1,20 @@
 """Tests for coverage-guided exploration."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from hypothesis import HealthCheck, settings as h_settings
 
 from spectral.checker.parser import FizzParser
 from spectral.driver.base import DriverRegistry
 from spectral.explorer.builder import build_state_machine
-from spectral.explorer.coverage import CoverageTracker, abstract_state, _abstract_value
+from spectral.explorer.coverage import (
+    CoverageTracker,
+    ExplorationProgress,
+    abstract_state,
+    _abstract_value,
+)
 
 
 def _run_machine(machine_cls, max_examples=50, steps=20):
@@ -120,6 +127,148 @@ class TestCoverageTracker:
         assert t.total_coverage() == 1
         t.reset()
         assert t.total_coverage() == 0
+
+    def test_actions_seen(self) -> None:
+        t = CoverageTracker()
+        t.reset_case()
+        t.record("Create", {"items": {}})
+        t.record("Delete", {"items": {}})
+        t.commit_case()
+        assert t.actions_seen() == {"Create", "Delete"}
+
+    def test_save_and_load(self) -> None:
+        t = CoverageTracker()
+        t.reset_case()
+        t.record("Create", {"items": {}})
+        t.record("Delete", {"items": {"a": 1}})
+        t.commit_case()
+        assert t.total_coverage() == 2
+
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            path = Path(f.name)
+        try:
+            t.save(path)
+
+            t2 = CoverageTracker()
+            t2.load(path)
+            assert t2.total_coverage() == 2
+        finally:
+            path.unlink(missing_ok=True)
+
+
+class TestExplorationProgress:
+    def test_basic_tracking(self) -> None:
+        p = ExplorationProgress(report_interval=999)
+        p.on_case_start()
+        p.on_action("Create")
+        p.on_action("Delete")
+        p.on_case_end()
+        assert p.examples_run == 1
+        assert p.total_steps == 2
+        assert p.action_counts["Create"] == 1
+        assert p.action_counts["Delete"] == 1
+
+    def test_error_tracking(self) -> None:
+        p = ExplorationProgress(report_interval=999)
+        p.on_error("Invariant 'Bounded' at step 5")
+        assert len(p.errors) == 1
+
+    def test_save_and_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = Path(tmpdir) / "progress.json"
+            tracker = CoverageTracker()
+
+            p = ExplorationProgress(
+                tracker=tracker,
+                report_interval=999,
+                state_file=state_file,
+            )
+            p.on_case_start()
+            p.on_action("Create")
+            p.on_action("Delete")
+            p.on_case_end()
+            tracker.reset_case()
+            tracker.record("Create", {"x": 0})
+            tracker.commit_case()
+            p.on_error("test error")
+            p.save_state()
+
+            # Load into new progress reporter
+            tracker2 = CoverageTracker()
+            p2 = ExplorationProgress(
+                tracker=tracker2,
+                report_interval=999,
+                state_file=state_file,
+            )
+            p2.load_state()
+            assert p2.examples_run == 1
+            assert p2.total_steps == 2
+            assert p2.action_counts["Create"] == 1
+            assert len(p2.errors) == 1
+            assert tracker2.total_coverage() == 1
+
+    def test_with_coverage_tracker(self) -> None:
+        tracker = CoverageTracker()
+        p = ExplorationProgress(tracker=tracker, report_interval=999)
+        tracker.reset_case()
+        tracker.record("Create", {"x": 0})
+        tracker.commit_case()
+        p.on_case_start()
+        p.on_action("Create")
+        p.on_case_end()
+        assert p.elapsed_seconds >= 0
+
+
+class TestProgressWithBuilder:
+    def test_progress_tracks_actions(self) -> None:
+        parser = FizzParser()
+        source = """\
+action Init:
+    x = 0
+
+action Increment:
+    if x < 3:
+        x = x + 1
+
+action Reset:
+    x = 0
+
+always assertion Bounded:
+    return x <= 3
+"""
+        spec = parser.parse(source)
+        registry = DriverRegistry()
+        progress = ExplorationProgress(report_interval=999)
+        machine_cls = build_state_machine(
+            spec, registry, coverage_guided=True, progress=progress,
+        )
+        result = _run_machine(machine_cls, max_examples=20, steps=5)
+        assert result.wasSuccessful()
+        assert progress.examples_run >= 20
+        assert progress.total_steps > 0
+        assert "Increment" in progress.action_counts
+
+    def test_progress_captures_errors(self) -> None:
+        parser = FizzParser()
+        source = """\
+action Init:
+    x = 0
+
+action Increment:
+    x = x + 1
+
+always assertion Bounded:
+    return x <= 3
+"""
+        spec = parser.parse(source)
+        registry = DriverRegistry()
+        progress = ExplorationProgress(report_interval=999)
+        machine_cls = build_state_machine(
+            spec, registry, coverage_guided=True, progress=progress,
+        )
+        result = _run_machine(machine_cls, max_examples=50, steps=10)
+        assert not result.wasSuccessful()
+        assert len(progress.errors) > 0
 
 
 class TestCoverageGuidedBuilder:

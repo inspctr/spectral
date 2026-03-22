@@ -352,6 +352,10 @@ def smoke(
 @click.option("--model-only", is_flag=True, help="Skip stubs — explore model state only.")
 @click.option("--coverage", "coverage_guided", is_flag=True,
               help="Enable coverage-guided exploration (bias toward unexplored state transitions).")
+@click.option("--progress-interval", default=10, help="Seconds between progress reports (0 to disable).")
+@click.option("--state-dir", type=click.Path(path_type=Path), default=None,
+              help="Directory for saving/resuming exploration state.")
+@click.option("--resume", is_flag=True, help="Resume a previously interrupted exploration.")
 def explore(
     project: Path | None,
     spec_file: Path | None,
@@ -364,6 +368,9 @@ def explore(
     stateful_step_count: int,
     model_only: bool,
     coverage_guided: bool,
+    progress_interval: int,
+    state_dir: Path | None,
+    resume: bool,
 ) -> None:
     """Run full Hypothesis exploratory testing against a .fizz spec.
 
@@ -376,13 +383,22 @@ def explore(
     Model-only (no stubs, no cluster):
         spectral-explore explore examples/gitops-operator/ --model-only
         spectral-explore explore --spec spec.fizz
+
+    \b
+    With progress reporting and resume:
+        spectral-explore explore project/ --coverage --progress-interval 10
+        spectral-explore explore project/ --coverage --state-dir .spectral-state
+        # Ctrl+C to interrupt, then:
+        spectral-explore explore project/ --coverage --state-dir .spectral-state --resume
     """
+    import signal
+
     from hypothesis import HealthCheck, settings as h_settings
 
     from spectral.explorer.builder import build_state_machine
+    from spectral.explorer.coverage import ExplorationProgress
 
     if model_only:
-        # Model-only: load spec and sub-models but skip stubs/drivers
         spec, registry, project_config, sub_models = _resolve_model_only(
             project, spec_file,
         )
@@ -395,7 +411,6 @@ def explore(
     if not registered:
         console.print("[yellow]No stubs loaded — running model-only exploration.[/yellow]")
 
-    # Pre-flight: verify cluster connectivity
     if registered:
         _preflight_check(registry)
 
@@ -407,11 +422,53 @@ def explore(
     else:
         console.print(f"Exploring (max_examples={max_examples}, steps={stateful_step_count})")
 
+    # Set up state directory for persistence
+    state_file = None
+    if state_dir is not None:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_file = state_dir / "progress.json"
+
+    # Build state machine with progress reporting
+    progress_reporter = ExplorationProgress(
+        report_interval=progress_interval if progress_interval > 0 else 999999,
+        state_file=state_file,
+    )
+
     machine_cls = build_state_machine(
         spec, registry,
         sub_models=sub_models or None,
         coverage_guided=coverage_guided,
+        progress=progress_reporter,
     )
+
+    # Link tracker to progress reporter
+    tracker = getattr(machine_cls, "_spectral_coverage", None)
+    progress_reporter.tracker = tracker
+
+    # Resume from previous state if requested
+    if resume and state_file is not None:
+        progress_reporter.load_state()
+        prev_examples = progress_reporter.examples_run
+        prev_coverage = tracker.total_coverage() if tracker else 0
+        console.print(f"  Resuming from {prev_examples} examples, {prev_coverage} coverage transitions")
+
+    # Set up Ctrl+C handler for graceful interruption
+    interrupted = False
+
+    def signal_handler(sig: int, frame: Any) -> None:
+        nonlocal interrupted
+        if interrupted:
+            # Second Ctrl+C — force exit
+            raise SystemExit(130)
+        interrupted = True
+        progress_reporter.interrupt()
+        console.print("\n[yellow]Interrupted — saving state...[/yellow]")
+        progress_reporter.save_state()
+        progress_reporter.print_summary()
+        raise SystemExit(130)
+
+    original_handler = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal_handler)
 
     test_settings = h_settings(
         max_examples=max_examples,
@@ -428,24 +485,25 @@ def explore(
         runner = unittest.TextTestRunner(verbosity=2)
         result = runner.run(suite)
 
-        # Report coverage stats if coverage-guided
-        tracker = getattr(machine_cls, "_spectral_coverage", None)
-        if tracker is not None:
-            console.print(f"\n[bold]Coverage:[/bold] {tracker.total_coverage()} "
-                          f"unique (action, state-region) transitions explored")
+        # Save final state
+        progress_reporter.save_state()
+        progress_reporter.print_summary()
 
         if result.wasSuccessful():
-            console.print("\n[bold green]Exploration passed.[/bold green]")
+            console.print("[bold green]Exploration passed.[/bold green]")
             raise SystemExit(0)
         else:
-            console.print("\n[bold red]Exploration found failures.[/bold red]")
+            console.print("[bold red]Exploration found failures.[/bold red]")
             raise SystemExit(1)
 
     except SystemExit:
         raise
     except Exception as e:
+        progress_reporter.save_state()
         console.print(f"\n[bold red]Exploration error: {e}[/bold red]")
         raise SystemExit(1)
+    finally:
+        signal.signal(signal.SIGINT, original_handler)
 
 
 # --- Helpers ---
