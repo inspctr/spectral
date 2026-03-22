@@ -30,7 +30,7 @@ import random
 from dataclasses import dataclass
 from typing import Any
 
-from hypothesis import HealthCheck, assume, settings as h_settings
+from hypothesis import HealthCheck, assume, settings as h_settings, target
 from hypothesis.stateful import (
     RuleBasedStateMachine,
     initialize,
@@ -57,6 +57,7 @@ def _get_event_loop() -> asyncio.AbstractEventLoop:
         asyncio.set_event_loop(loop)
         return loop
 from spectral.driver.base import DriverRegistry
+from spectral.explorer.coverage import CoverageTracker
 from spectral.explorer.model import ModelState, SubModelManager
 from spectral.explorer.strategies import is_static_domain, nondets_to_strategies, _reset_unique_counters
 
@@ -188,6 +189,7 @@ def build_state_machine(
     registry: DriverRegistry,
     surfaces: list[Surface] | None = None,
     sub_models: list[SubModelSpec] | None = None,
+    coverage_guided: bool = False,
 ) -> type[RuleBasedStateMachine]:
     """Build a Hypothesis RuleBasedStateMachine from a .fizz spec.
 
@@ -196,12 +198,15 @@ def build_state_machine(
         registry: DriverRegistry with action implementations registered.
         surfaces: Which surfaces to test. If None, uses all registered surfaces.
         sub_models: Sub-model configurations to flatten into the state machine.
+        coverage_guided: If True, use hypothesis.target() to maximize
+            state-transition coverage across test cases.
 
     Returns:
         A RuleBasedStateMachine subclass ready for Hypothesis to run.
     """
     attrs: dict[str, Any] = {}
     sub_models = sub_models or []
+    tracker = CoverageTracker() if coverage_guided else None
 
     # Track which parent actions trigger sub-model lifecycle
     lifecycle_actions: dict[str, list[str]] = {}  # action_name -> [sm_name, ...]
@@ -218,6 +223,10 @@ def build_state_machine(
         self._registry = registry
         self._surfaces = surfaces
         self._step_count = 0
+        self._coverage = tracker
+
+        if tracker is not None:
+            tracker.reset_case()
 
         # Set up sub-model managers
         for sm in sub_models:
@@ -315,6 +324,15 @@ def build_state_machine(
     # --- Teardown ---
 
     def teardown(self: Any) -> None:
+        # Report coverage to Hypothesis optimizer
+        if self._coverage is not None:
+            try:
+                target(float(self._coverage.case_coverage()), label="transition_coverage")
+                target(float(self._coverage.new_coverage()), label="new_coverage")
+            except Exception:
+                pass  # target() errors shouldn't break teardown
+            self._coverage.commit_case()
+
         try:
             loop = _get_event_loop()
             if loop.is_closed():
@@ -330,7 +348,9 @@ def build_state_machine(
     import hashlib
     content_hash = hashlib.md5(spec.source.encode()).hexdigest()[:8]
     class_name = f"SpectralExplorer_{content_hash}"
-    return type(class_name, (RuleBasedStateMachine,), attrs)
+    cls = type(class_name, (RuleBasedStateMachine,), attrs)
+    cls._spectral_coverage = tracker  # type: ignore[attr-defined]
+    return cls
 
 
 def _make_parent_rule(
@@ -372,6 +392,10 @@ def _make_parent_rule(
         # Update parent model state
         self._model.apply_action(action.name, kwargs)
         self._step_count += 1
+
+        # Record coverage
+        if self._coverage is not None:
+            self._coverage.record(action.name, self._model._state)
 
         # Notify sub-models of lifecycle events
         if triggers_lifecycle:
@@ -449,6 +473,10 @@ def _make_sub_model_rule(
         # Update instance state
         instance.apply_action(action.name, kwargs)
         self._step_count += 1
+
+        # Record coverage (use sub-model-qualified action name + instance state)
+        if self._coverage is not None:
+            self._coverage.record(f"{sm_name}__{action.name}", instance._state)
 
         # Execute through real system
         # Sub-model stubs may need instance context — pass instance params

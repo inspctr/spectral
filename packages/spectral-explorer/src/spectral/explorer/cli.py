@@ -350,6 +350,8 @@ def smoke(
 @click.option("--max-examples", default=50, help="Hypothesis max examples.")
 @click.option("--stateful-step-count", default=10, help="Max steps per test case.")
 @click.option("--model-only", is_flag=True, help="Skip stubs — explore model state only.")
+@click.option("--coverage", "coverage_guided", is_flag=True,
+              help="Enable coverage-guided exploration (bias toward unexplored state transitions).")
 def explore(
     project: Path | None,
     spec_file: Path | None,
@@ -361,6 +363,7 @@ def explore(
     max_examples: int,
     stateful_step_count: int,
     model_only: bool,
+    coverage_guided: bool,
 ) -> None:
     """Run full Hypothesis exploratory testing against a .fizz spec.
 
@@ -399,9 +402,16 @@ def explore(
     if sub_models:
         console.print(f"  Sub-models: {', '.join(sm.name for sm in sub_models)}")
 
-    console.print(f"Exploring (max_examples={max_examples}, steps={stateful_step_count})")
+    if coverage_guided:
+        console.print(f"Exploring with coverage guidance (max_examples={max_examples}, steps={stateful_step_count})")
+    else:
+        console.print(f"Exploring (max_examples={max_examples}, steps={stateful_step_count})")
 
-    machine_cls = build_state_machine(spec, registry, sub_models=sub_models or None)
+    machine_cls = build_state_machine(
+        spec, registry,
+        sub_models=sub_models or None,
+        coverage_guided=coverage_guided,
+    )
 
     test_settings = h_settings(
         max_examples=max_examples,
@@ -417,6 +427,12 @@ def explore(
         suite = unittest.TestLoader().loadTestsFromTestCase(machine_cls.TestCase)
         runner = unittest.TextTestRunner(verbosity=2)
         result = runner.run(suite)
+
+        # Report coverage stats if coverage-guided
+        tracker = getattr(machine_cls, "_spectral_coverage", None)
+        if tracker is not None:
+            console.print(f"\n[bold]Coverage:[/bold] {tracker.total_coverage()} "
+                          f"unique (action, state-region) transitions explored")
 
         if result.wasSuccessful():
             console.print("\n[bold green]Exploration passed.[/bold green]")

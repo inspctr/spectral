@@ -20,7 +20,9 @@ timeouts for eventually-consistent systems. **Unbounded name generation** via
 `unique()` domains enables Hypothesis to explore beyond fixed name pools while
 BFS uses configurable finite substitution for sanity checking. 229 unit tests
 passing; live cluster smoke tests and exploration verified against OSD 4.14
-with GitOps operator v1.20.
+with GitOps operator v1.20. **Coverage-guided exploration** uses
+`hypothesis.target()` to bias search toward unexplored state-transition
+regions.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
@@ -85,12 +87,13 @@ possible. `unique()` domains are substituted with finite pools during BFS.
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses. Resets unique counters per test run |
+| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses. Resets unique counters per test run. Optional `coverage_guided=True` records (action, state-region) transitions and feeds coverage metrics to `hypothesis.target()` |
+| `coverage.py` | Done | Coverage tracker for guided exploration. `abstract_state()` reduces model state to coarse-grained regions (bool values, int sign buckets, collection cardinality buckets). `CoverageTracker` tracks per-case and global (action, region) pairs. Reports `case_coverage`, `new_coverage`, and `total_coverage` for Hypothesis targeting |
 | `model.py` | Done | Model state tracker with sub-model support: `ModelState` (initialize, apply_action, check_invariants, notify_sub_models, check_all_invariants), `SubModelInstance` (per-instance state with param injection), `SubModelManager` (instance lifecycle, ready_when gating, param_mapping, cross-instance invariant checking) |
 | `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains. `unique()` → counter-based strategy producing `prefix-0`, `prefix-1`, etc. Thread-safe counters reset per test run |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
 | `validation.py` | Done | Stub parameter validation against spec, roundtrip classification (full/partial/model_only), roundtrip filtering by executability |
-| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Loads sub-models from spectral.toml. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands`, `--model-only` |
+| `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Loads sub-models from spectral.toml. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands`, `--model-only`, `--coverage` |
 
 ### spectral-modeler (Doc → Model)
 
@@ -137,6 +140,52 @@ action CreateApplication:
   instances, missing multi-instance interaction bugs
 - `unique()` lets Hypothesis explore 5, 10, 15+ instances per run
 - BFS remains useful as a spec sanity check with bounded substitution
+
+---
+
+## Coverage-Guided Exploration
+
+The coverage system biases Hypothesis toward unexplored state-transition
+regions. Instead of random walk through the state space, the explorer
+tracks which (action, state-region) pairs have been exercised and uses
+`hypothesis.target()` to maximize coverage across test cases.
+
+**State abstraction:**
+Model state is reduced to coarse-grained "regions" — structurally distinct
+states rather than every possible value:
+- Bools: exact value
+- Ints: sign bucket (negative, zero, positive)
+- Strings: opaque ("str")
+- Collections (dict/list/set): cardinality bucket (0, 1, 2, 3+)
+
+Two states are in the same region if they have the same structure: same
+variables with the same abstracted values. This means "1 item in items" and
+"2 items in items" are different regions, but "items = {a: 1}" and
+"items = {b: 2}" are the same region.
+
+**How it works:**
+1. `CoverageTracker` records (action_name, state_region) after each action
+2. At test case teardown, two `target()` calls report metrics:
+   - `transition_coverage`: total unique pairs in this test case
+   - `new_coverage`: pairs not seen in any previous test case
+3. Hypothesis optimizes toward test cases with higher coverage values
+4. Global coverage accumulates across test cases — later cases must find
+   genuinely new regions to score high on `new_coverage`
+
+**CLI usage:**
+```bash
+spectral-explore explore project/ --coverage
+spectral-explore explore project/ --coverage --max-examples 1000  # more examples = stronger effect
+```
+
+**Results on gitops-operator model:**
+- Without coverage: random walk, explores same regions repeatedly
+- With coverage (50 examples × 15 steps): 58 unique (action, region) transitions
+- Effect is more pronounced with more examples (Hypothesis docs recommend 1000+)
+
+**Future extension:**
+- Instrumentation-based coverage: use real system coverage (code lines, API endpoints)
+  as an additional `target()` signal alongside model-based coverage
 
 ---
 
@@ -284,7 +333,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 ## Test Suite
 
-229 tests, all passing.
+246 tests, all passing.
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
@@ -301,6 +350,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 | `tests/unit/test_explorer/test_strategies.py` | 12 | Static/dynamic domain splitting, unique() counter strategy |
 | `tests/unit/test_explorer/test_model.py` | 18 | Model state, sub-model instances, sub-model managers, lifecycle notifications |
 | `tests/unit/test_explorer/test_builder.py` | 12 | Hypothesis state machine runs, violation detection, observation pass/fail/skip, unique() unbounded growth |
+| `tests/unit/test_explorer/test_coverage.py` | 17 | State abstraction, coverage tracker, coverage-guided builder integration |
 | `tests/unit/test_explorer/test_roundtrips.py` | 9 | Roundtrip extraction from counter and gitops specs |
 | `tests/unit/test_explorer/test_validation.py` | 15 | Stub validation, roundtrip classification, filtering |
 
@@ -357,7 +407,7 @@ spectral/
 │   ├── unit/test_core/         # 20 tests
 │   ├── unit/test_checker/      # 91 tests
 │   ├── unit/test_driver/       # 54 tests
-│   ├── unit/test_explorer/     # 66 tests
+│   ├── unit/test_explorer/     # 83 tests
 │   ├── integration/            # Empty
 │   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator
 └── examples/gitops-operator/   # Split model: operator.fizz + argocd_instance.fizz + stubs + observer
@@ -383,6 +433,7 @@ spectral/
 - **Command logging**: `CommandRecord` captures all CLI commands executed during a run. `--show-commands` flag prints them for debugging and auditability.
 - **Stub validation**: At load time, stub parameter names are checked against spec's `any` variable names. `--filter` controls which roundtrips run based on stub coverage.
 - **Explicit namespace override**: Stubs can pass `-n <ns>` in `driver.run()` args to override the driver's default namespace. `_build_command` skips its default `-n` when an explicit one is present. Essential for cross-namespace operations.
+- **Coverage-guided exploration**: `hypothesis.target()` maximizes state-transition coverage. State abstraction (sign buckets, cardinality buckets) identifies structurally distinct states. Tracks per-case and cross-case novelty. Effect strengthens with more examples. Extensible to instrumentation-based coverage.
 
 ---
 
