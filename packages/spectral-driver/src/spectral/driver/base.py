@@ -8,9 +8,11 @@ protocol.
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from spectral.core.results import ActionResult
@@ -137,6 +139,26 @@ class ResourceTracker:
         """Clear all tracked resources."""
         self._resources.clear()
         self._seen.clear()
+
+    def save(self, path: Path) -> None:
+        """Persist tracked resources to a JSON manifest for later cleanup."""
+        data = {
+            "run_id": self.run_id,
+            "resources": [
+                {"kind": r.kind, "name": r.name, "namespace": r.namespace}
+                for r in self._resources
+            ],
+        }
+        path.write_text(json.dumps(data, indent=2))
+
+    @classmethod
+    def load(cls, path: Path) -> "ResourceTracker":
+        """Restore a ResourceTracker from a saved JSON manifest."""
+        data = json.loads(path.read_text())
+        tracker = cls(run_id=data["run_id"])
+        for entry in data["resources"]:
+            tracker.track(entry["kind"], entry["name"], entry.get("namespace"))
+        return tracker
 
     def __len__(self) -> int:
         return len(self._resources)

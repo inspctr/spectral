@@ -468,6 +468,7 @@ def explore(
         progress_reporter.interrupt()
         console.print("\n[yellow]Interrupted — saving state...[/yellow]")
         progress_reporter.save_state()
+        _save_resource_manifest(registry, state_dir or project or Path("."))
         progress_reporter.print_summary()
         if cleanup and registered:
             _cleanup_tracked_resources(registry)
@@ -493,6 +494,7 @@ def explore(
 
         # Save final state
         progress_reporter.save_state()
+        _save_resource_manifest(registry, state_dir or project or Path("."))
         progress_reporter.print_summary()
 
         if cleanup and registered:
@@ -509,12 +511,129 @@ def explore(
         raise
     except Exception as e:
         progress_reporter.save_state()
+        _save_resource_manifest(registry, state_dir or project or Path("."))
         if cleanup and registered:
             _cleanup_tracked_resources(registry)
         console.print(f"\n[bold red]Exploration error: {e}[/bold red]")
         raise SystemExit(1)
     finally:
         signal.signal(signal.SIGINT, original_handler)
+
+
+@main.command()
+@click.argument("path", type=click.Path(exists=True, path_type=Path))
+@click.option("--binary", default="kubectl", help="CLI binary to use (kubectl or oc).")
+@click.option("--namespace", "-n", default=None, help="Override namespace for cleanup.")
+@click.option("--context", default=None, help="Kubernetes context.")
+@click.option("--kubeconfig", default=None, help="Path to kubeconfig file.")
+@click.option("--dry-run", is_flag=True, help="Show what would be deleted without deleting.")
+def cleanup(
+    path: Path,
+    binary: str,
+    namespace: str | None,
+    context: str | None,
+    kubeconfig: str | None,
+    dry_run: bool,
+) -> None:
+    """Clean up resources from a previous exploration run.
+
+    \b
+    Reads a resource manifest (.spectral-resources.json) and deletes
+    all tracked resources in reverse creation order.
+
+    \b
+    Usage:
+        spectral-explore cleanup examples/argo-rollouts/
+        spectral-explore cleanup /tmp/spectral-state/
+        spectral-explore cleanup .spectral-resources.json
+        spectral-explore cleanup examples/argo-rollouts/ --dry-run
+    """
+    from spectral.driver.base import ResourceTracker
+
+    # Resolve manifest path
+    if path.is_file() and path.suffix == ".json":
+        manifest_path = path
+    elif path.is_dir():
+        manifest_path = path / ".spectral-resources.json"
+    else:
+        console.print(f"[red]Cannot find resource manifest at {path}[/red]")
+        raise SystemExit(1)
+
+    if not manifest_path.exists():
+        console.print(f"[yellow]No resource manifest found at {manifest_path}[/yellow]")
+        console.print("[dim]Run an exploration first, or check the path.[/dim]")
+        raise SystemExit(0)
+
+    tracker = ResourceTracker.load(manifest_path)
+    if len(tracker) == 0:
+        console.print("[yellow]No resources to clean up.[/yellow]")
+        raise SystemExit(0)
+
+    console.print(f"[bold]Resource manifest:[/bold] {manifest_path}")
+    console.print(f"  Run ID: {tracker.run_id}")
+    console.print(f"  Resources: {len(tracker)}")
+
+    # Show what will be deleted
+    ns_resources = []
+    other_resources = []
+    for res in tracker.resources_reversed:
+        if res.kind == "namespace":
+            ns_resources.append(res)
+        else:
+            other_resources.append(res)
+
+    for res in other_resources + ns_resources:
+        ns_info = f" (ns: {res.namespace})" if res.namespace else ""
+        console.print(f"    {res.ref}{ns_info}")
+
+    if dry_run:
+        console.print("\n[yellow]Dry run — nothing deleted.[/yellow]")
+        raise SystemExit(0)
+
+    # Build a driver for cleanup
+    kube_config = KubeConfig(
+        binary=binary,
+        namespace=namespace,
+        context=context,
+        kubeconfig=kubeconfig,
+    )
+    from spectral.driver.kubectl import KubectlDriver as _KubectlDriver
+    driver = _KubectlDriver(kube_config)
+
+    loop = _get_or_create_event_loop()
+    total_cleaned = 0
+
+    console.print(f"\n[bold]Deleting {len(tracker)} resource(s)...[/bold]")
+
+    for res in other_resources:
+        ns_args = ["-n", res.namespace] if res.namespace else []
+        result = loop.run_until_complete(
+            driver.run(*ns_args, "delete", res.kind, res.name, "--wait=false")
+        )
+        if result.success:
+            console.print(f"  [dim]deleted {res.ref}[/dim]")
+            total_cleaned += 1
+        else:
+            console.print(f"  [yellow]failed to delete {res.ref}: {result.error}[/yellow]")
+
+    for res in ns_resources:
+        result = loop.run_until_complete(
+            driver.run("delete", "namespace", res.name, "--wait=false")
+        )
+        if result.success:
+            console.print(f"  [dim]deleted namespace/{res.name}[/dim]")
+            total_cleaned += 1
+        else:
+            console.print(f"  [yellow]failed to delete namespace/{res.name}: {result.error}[/yellow]")
+
+    console.print(f"\n  Cleaned up {total_cleaned}/{len(tracker)} resource(s).")
+
+    # Remove the manifest file after successful cleanup
+    if total_cleaned == len(tracker):
+        manifest_path.unlink()
+        console.print(f"  [dim]Removed {manifest_path}[/dim]")
+
+    raise SystemExit(0)
 
 
 # --- Helpers ---
@@ -586,6 +705,26 @@ def _resolve_project_or_args(
         return spec, registry, None, []
     else:
         raise click.UsageError("Provide a project directory or --spec path.")
+
+
+def _save_resource_manifest(registry: DriverRegistry, output_dir: Path) -> None:
+    """Save tracked resources to a manifest file for later cleanup.
+
+    Writes to `output_dir/.spectral-resources.json`. This file persists
+    across runs so `spectral-explore cleanup` can delete resources even
+    if the exploration was run with `--no-cleanup`.
+    """
+    from spectral.driver.base import ResourceTracker
+
+    for surface, driver in registry._drivers.items():
+        tracker = getattr(driver, "tracker", None)
+        if not tracker or len(tracker) == 0:
+            continue
+
+        manifest_path = output_dir / ".spectral-resources.json"
+        tracker.save(manifest_path)
+        console.print(f"  Resource manifest saved to {manifest_path}")
+        break
 
 
 def _ensure_test_namespace(registry: DriverRegistry) -> None:

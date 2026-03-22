@@ -202,3 +202,20 @@ class TestResourceTracker:
         # Can re-add after clear
         t.track("rollout", "r1")
         assert len(t) == 1
+
+    def test_save_and_load(self, tmp_path) -> None:
+        t = ResourceTracker(run_id="save-test")
+        t.track("namespace", "test-ns")
+        t.track("rollout", "r1", "test-ns")
+        t.track("secret", "s1", "test-ns")
+
+        manifest = tmp_path / "resources.json"
+        t.save(manifest)
+
+        loaded = ResourceTracker.load(manifest)
+        assert loaded.run_id == "save-test"
+        assert len(loaded) == 3
+        assert loaded.resources[0].kind == "namespace"
+        assert loaded.resources[1].name == "r1"
+        assert loaded.resources[2].namespace == "test-ns"
+        assert loaded.label == "spectral.io/run=save-test"
