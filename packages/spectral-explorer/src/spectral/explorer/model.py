@@ -37,6 +37,7 @@ class SubModelInstance:
         self._action_map: dict[str, ActionDef] = {
             a.name: a for a in spec.actions
         }
+        self._sub_models: dict[str, SubModelManager] = {}
 
     @property
     def state(self) -> dict[str, Any]:
@@ -87,8 +88,34 @@ class SubModelInstance:
         except Exception:
             return False
 
+    def add_sub_model(self, manager: SubModelManager) -> None:
+        """Register a child sub-model manager."""
+        self._sub_models[manager.name] = manager
+
+    def get_sub_model(self, name: str) -> SubModelManager:
+        return self._sub_models[name]
+
+    @property
+    def sub_models(self) -> dict[str, SubModelManager]:
+        return dict(self._sub_models)
+
+    def notify_sub_models(
+        self,
+        action_name: str,
+        choices: dict[str, Any],
+    ) -> None:
+        """Create/destroy child sub-model instances based on lifecycle actions."""
+        for sm in self._sub_models.values():
+            instance_key = choices.get(sm.instance_var)
+            if instance_key is None:
+                continue
+            if action_name == sm.created_by and not sm.has_instance(instance_key):
+                sm.create_instance(instance_key, choices)
+            elif action_name == sm.destroyed_by and sm.has_instance(instance_key):
+                sm.destroy_instance(instance_key)
+
     def check_invariants(self) -> str | None:
-        """Check all invariants against this instance's state."""
+        """Check this instance's own invariants (not children)."""
         for inv in self.spec.invariants:
             try:
                 indented = "\n".join(f"    {line}" for line in inv.body.split("\n"))
@@ -100,6 +127,21 @@ class SubModelInstance:
                     return inv.name
             except Exception:
                 return inv.name
+        return None
+
+    def check_all_invariants(self) -> str | None:
+        """Check own invariants and all child sub-model invariants.
+
+        Returns qualified name on first violation (e.g. "child[key].InvName"), or None.
+        """
+        violation = self.check_invariants()
+        if violation is not None:
+            return violation
+        for sm_name, sm in self._sub_models.items():
+            result = sm.check_all_invariants()
+            if result is not None:
+                instance_key, inv_name = result
+                return f"{sm_name}[{instance_key}].{inv_name}"
         return None
 
 
@@ -117,6 +159,7 @@ class SubModelManager:
         instance_var: str,
         ready_when: str | None = None,
         param_mapping: dict[str, str] | None = None,
+        child_templates: list[SubModelManager] | None = None,
     ) -> None:
         self.name = name
         self.spec = spec
@@ -124,6 +167,7 @@ class SubModelManager:
         self.ready_when = ready_when
         self.param_mapping = param_mapping or {}
         self._instances: dict[str, SubModelInstance] = {}
+        self._child_templates: list[SubModelManager] = child_templates or []
 
     @property
     def instances(self) -> dict[str, SubModelInstance]:
@@ -137,6 +181,23 @@ class SubModelManager:
 
     def get_instance(self, key: str) -> SubModelInstance:
         return self._instances[key]
+
+    def clone(self) -> SubModelManager:
+        """Create a fresh manager with same config but no instances.
+
+        Used to stamp out child managers for each sub-model instance.
+        """
+        mgr = SubModelManager(
+            name=self.name,
+            spec=self.spec,
+            instance_var=self.instance_var,
+            ready_when=self.ready_when,
+            param_mapping=self.param_mapping,
+            child_templates=[t.clone() for t in self._child_templates],
+        )
+        mgr.created_by = getattr(self, "created_by", "")
+        mgr.destroyed_by = getattr(self, "destroyed_by", "")
+        return mgr
 
     def create_instance(self, key: str, parent_choices: dict[str, Any]) -> SubModelInstance:
         """Create and initialize a new sub-model instance.
@@ -154,6 +215,11 @@ class SubModelManager:
 
         instance = SubModelInstance(self.spec, key, params)
         instance.initialize()
+
+        # Set up child sub-model managers from templates
+        for template in self._child_templates:
+            instance.add_sub_model(template.clone())
+
         self._instances[key] = instance
         return instance
 
@@ -174,12 +240,13 @@ class SubModelManager:
             return False
 
     def check_all_invariants(self) -> tuple[str, str] | None:
-        """Check invariants across all instances.
+        """Check invariants across all instances, including nested children.
 
-        Returns (instance_key, invariant_name) on first violation, or None.
+        Returns (instance_key, violation_name) on first violation, or None.
+        The violation_name may include nested paths like "child[key].InvName".
         """
         for key, instance in self._instances.items():
-            violation = instance.check_invariants()
+            violation = instance.check_all_invariants()
             if violation is not None:
                 return key, violation
         return None

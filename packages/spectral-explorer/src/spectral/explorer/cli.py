@@ -83,10 +83,30 @@ def _load_from_project(
             driver = factory(surface_config.params)
             registry.register_driver(surface_enum, driver)
 
-    # Load sub-models
-    sub_model_specs: list[SubModelSpec] = []
-    for sm_name, sm_config in config.sub_models.items():
-        sm_spec_path = config.sub_model_spec_path(sm_name)
+    # Load sub-models (recursively)
+    sub_model_specs = _load_sub_models(
+        config.sub_models, config.project_dir, parser, registry, surface_filter,
+    )
+
+    return spec, registry, config, sub_model_specs
+
+
+def _load_sub_models(
+    sub_models: dict[str, Any],
+    project_dir: Path,
+    parser: Any,
+    registry: DriverRegistry,
+    surface_filter: str | None,
+) -> list[SubModelSpec]:
+    """Recursively load sub-model specs, stubs, and drivers."""
+    from spectral.core.project import SubModelConfig
+
+    result: list[SubModelSpec] = []
+    for sm_name, sm_config in sub_models.items():
+        if not isinstance(sm_config, SubModelConfig):
+            continue
+
+        sm_spec_path = project_dir / sm_config.spec
         if not sm_spec_path.exists():
             console.print(f"[yellow]Sub-model spec not found: {sm_spec_path}, skipping.[/yellow]")
             continue
@@ -101,7 +121,7 @@ def _load_from_project(
             if surface_filter and surface_name != surface_filter:
                 continue
 
-            sm_stubs_path = config.sub_model_stubs_path(sm_name, surface_name)
+            sm_stubs_path = project_dir / surface_config.stubs
             if not sm_stubs_path.exists():
                 console.print(f"[yellow]Sub-model stubs not found: {sm_stubs_path}, skipping.[/yellow]")
                 continue
@@ -109,13 +129,17 @@ def _load_from_project(
             module = load_stubs_module(sm_stubs_path)
             register_stubs(module, registry)
 
-            # Create driver for sub-model surface if not already registered
             factory = _DRIVER_FACTORIES.get(surface_enum)
             if factory and surface_enum not in registry._drivers:
                 driver = factory(surface_config.params)
                 registry.register_driver(surface_enum, driver)
 
-        sub_model_specs.append(SubModelSpec(
+        # Recursively load children
+        children = _load_sub_models(
+            sm_config.sub_models, project_dir, parser, registry, surface_filter,
+        )
+
+        result.append(SubModelSpec(
             name=sm_name,
             spec=sm_spec,
             created_by=sm_config.created_by,
@@ -123,9 +147,10 @@ def _load_from_project(
             instance_var=sm_config.instance_var,
             ready_when=sm_config.ready_when,
             param_mapping=sm_config.param_mapping,
+            children=children or None,
         ))
 
-    return spec, registry, config, sub_model_specs
+    return result
 
 
 def _load_from_args(
@@ -678,28 +703,52 @@ def _resolve_model_only(
         config = ProjectConfig.load(project)
         spec = parser.parse_file(str(config.spec_path))
 
-        sub_model_specs: list[SubModelSpec] = []
-        for sm_name, sm_config in config.sub_models.items():
-            sm_spec_path = config.sub_model_spec_path(sm_name)
-            if not sm_spec_path.exists():
-                console.print(f"[yellow]Sub-model spec not found: {sm_spec_path}, skipping.[/yellow]")
-                continue
-            sm_spec = parser.parse_file(str(sm_spec_path))
-            sub_model_specs.append(SubModelSpec(
-                name=sm_name,
-                spec=sm_spec,
-                created_by=sm_config.created_by,
-                destroyed_by=sm_config.destroyed_by,
-                instance_var=sm_config.instance_var,
-                ready_when=sm_config.ready_when,
-                param_mapping=sm_config.param_mapping,
-            ))
+        sub_model_specs = _load_sub_models_model_only(
+            config.sub_models, config.project_dir, parser,
+        )
         return spec, registry, config, sub_model_specs
     elif spec_file:
         spec = parser.parse_file(str(spec_file))
         return spec, registry, None, []
     else:
         raise click.UsageError("Provide a project directory or --spec path.")
+
+
+def _load_sub_models_model_only(
+    sub_models: dict[str, Any],
+    project_dir: Path,
+    parser: Any,
+) -> list[SubModelSpec]:
+    """Recursively load sub-model specs for model-only exploration (no stubs)."""
+    from spectral.core.project import SubModelConfig
+
+    result: list[SubModelSpec] = []
+    for sm_name, sm_config in sub_models.items():
+        if not isinstance(sm_config, SubModelConfig):
+            continue
+
+        sm_spec_path = project_dir / sm_config.spec
+        if not sm_spec_path.exists():
+            console.print(f"[yellow]Sub-model spec not found: {sm_spec_path}, skipping.[/yellow]")
+            continue
+
+        sm_spec = parser.parse_file(str(sm_spec_path))
+        children = _load_sub_models_model_only(
+            sm_config.sub_models, project_dir, parser,
+        )
+
+        result.append(SubModelSpec(
+            name=sm_name,
+            spec=sm_spec,
+            created_by=sm_config.created_by,
+            destroyed_by=sm_config.destroyed_by,
+            instance_var=sm_config.instance_var,
+            ready_when=sm_config.ready_when,
+            param_mapping=sm_config.param_mapping,
+            children=children or None,
+        ))
+
+    return result
 
 
 def _resolve_project_or_args(

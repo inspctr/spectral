@@ -59,6 +59,9 @@ class SubModelConfig:
 
     Sub-models are instantiated by a parent action and destroyed by another.
     Each instance gets its own state, scoped by instance_var.
+
+    Sub-models can be nested to arbitrary depth — a sub-model can declare
+    its own sub_models, which are instantiated per-instance.
     """
 
     name: str
@@ -69,6 +72,7 @@ class SubModelConfig:
     ready_when: str | None = None
     params: dict[str, str] = field(default_factory=dict)
     surfaces: dict[str, SurfaceConfig] = field(default_factory=dict)
+    sub_models: dict[str, SubModelConfig] = field(default_factory=dict)
 
     @property
     def param_mapping(self) -> dict[str, str]:
@@ -144,26 +148,9 @@ class ProjectConfig:
         # Parse top-level surfaces
         surfaces = _parse_surfaces(data.get("surfaces", {}))
 
-        # Parse sub-models
-        sub_models: dict[str, SubModelConfig] = {}
-        for sm_name, sm_data in data.get("sub_models", {}).items():
-            if not isinstance(sm_data, dict):
-                continue
-            sm_spec = sm_data.get("spec")
-            if not sm_spec:
-                raise ValueError(
-                    f"Sub-model '{sm_name}' must have spec = '...'"
-                )
-            sub_models[sm_name] = SubModelConfig(
-                name=sm_name,
-                spec=sm_spec,
-                created_by=sm_data.get("created_by", ""),
-                destroyed_by=sm_data.get("destroyed_by", ""),
-                instance_var=sm_data.get("instance_var", ""),
-                ready_when=sm_data.get("ready_when"),
-                params=dict(sm_data.get("params", {})),
-                surfaces=_parse_surfaces(sm_data.get("surfaces", {})),
-            )
+        # Parse sub-models (recursive)
+        sub_models = _parse_sub_models(data.get("sub_models", {}))
+        _check_unique_sub_model_names(sub_models)
 
         return cls(
             spec=spec,
@@ -173,6 +160,52 @@ class ProjectConfig:
             params=params,
             sub_models=sub_models,
         )
+
+
+def _parse_sub_models(
+    data: dict[str, Any],
+    path: str = "",
+) -> dict[str, SubModelConfig]:
+    """Recursively parse sub-model configs from TOML data."""
+    sub_models: dict[str, SubModelConfig] = {}
+    for sm_name, sm_data in data.items():
+        if not isinstance(sm_data, dict):
+            continue
+        full_path = f"{path}.{sm_name}" if path else sm_name
+        sm_spec = sm_data.get("spec")
+        if not sm_spec:
+            raise ValueError(
+                f"Sub-model '{full_path}' must have spec = '...'"
+            )
+        children = _parse_sub_models(sm_data.get("sub_models", {}), full_path)
+        sub_models[sm_name] = SubModelConfig(
+            name=sm_name,
+            spec=sm_spec,
+            created_by=sm_data.get("created_by", ""),
+            destroyed_by=sm_data.get("destroyed_by", ""),
+            instance_var=sm_data.get("instance_var", ""),
+            ready_when=sm_data.get("ready_when"),
+            params=dict(sm_data.get("params", {})),
+            surfaces=_parse_surfaces(sm_data.get("surfaces", {})),
+            sub_models=children,
+        )
+    return sub_models
+
+
+def _check_unique_sub_model_names(
+    sub_models: dict[str, SubModelConfig],
+    seen: set[str] | None = None,
+) -> None:
+    """Ensure no duplicate sub-model names across the hierarchy."""
+    if seen is None:
+        seen = set()
+    for name, sm in sub_models.items():
+        if name in seen:
+            raise ValueError(
+                f"Duplicate sub-model name '{name}' in model hierarchy"
+            )
+        seen.add(name)
+        _check_unique_sub_model_names(sm.sub_models, seen)
 
 
 def _parse_surfaces(surfaces_data: dict[str, Any]) -> dict[str, SurfaceConfig]:

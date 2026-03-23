@@ -359,3 +359,217 @@ class TestModelStateWithSubModels:
         mgr.get_instance("c1")._state["count"] = 99
         violation = model.check_all_invariants()
         assert violation == "child[c1].CountMatchesItems"
+
+
+# =============================================================================
+# Nested sub-model specs
+# =============================================================================
+
+GRANDCHILD_SPEC = """\
+action Init:
+    tags = {}
+
+action AddTag:
+    any tag in ["alpha", "beta"]:
+        if tag not in tags:
+            tags[tag] = True
+
+action RemoveTag:
+    any tag in tags:
+        del tags[tag]
+
+always assertion TagsAreDict:
+    return isinstance(tags, dict)
+"""
+
+MIDDLE_SPEC = """\
+action Init:
+    widgets = {}
+
+action CreateWidget:
+    any widget_id in ["w1", "w2"]:
+        if widget_id not in widgets:
+            widgets[widget_id] = {"status": "ready"}
+
+action DeleteWidget:
+    any widget_id in widgets:
+        del widgets[widget_id]
+
+always assertion WidgetStatusValid:
+    return all(v["status"] in {"ready", "done"} for v in widgets.values())
+"""
+
+
+class TestNestedSubModels:
+    """Tests for arbitrary-depth sub-model nesting."""
+
+    def setup_method(self) -> None:
+        self.parser = FizzParser()
+
+    def test_instance_has_child_managers(self) -> None:
+        """SubModelInstance can own child SubModelManagers."""
+        middle_spec = self.parser.parse(MIDDLE_SPEC)
+        grandchild_spec = self.parser.parse(GRANDCHILD_SPEC)
+
+        # Create a grandchild template
+        gc_template = SubModelManager(
+            name="tag_store", spec=grandchild_spec,
+            instance_var="widget_id",
+        )
+        gc_template.created_by = "CreateWidget"
+        gc_template.destroyed_by = "DeleteWidget"
+
+        # Create middle manager with child template
+        mid_mgr = SubModelManager(
+            name="middle", spec=middle_spec,
+            instance_var="mid_id",
+            child_templates=[gc_template],
+        )
+        mid_mgr.created_by = "CreateChild"
+        mid_mgr.destroyed_by = "DeleteChild"
+
+        # Create an instance — it should get child managers
+        instance = mid_mgr.create_instance("m1", {"mid_id": "m1"})
+        assert "tag_store" in instance.sub_models
+
+    def test_nested_lifecycle(self) -> None:
+        """Child actions can create/destroy grandchild instances."""
+        middle_spec = self.parser.parse(MIDDLE_SPEC)
+        grandchild_spec = self.parser.parse(GRANDCHILD_SPEC)
+
+        gc_template = SubModelManager(
+            name="tag_store", spec=grandchild_spec,
+            instance_var="widget_id",
+        )
+        gc_template.created_by = "CreateWidget"
+        gc_template.destroyed_by = "DeleteWidget"
+
+        mid_mgr = SubModelManager(
+            name="middle", spec=middle_spec,
+            instance_var="mid_id",
+            child_templates=[gc_template],
+        )
+        mid_mgr.created_by = "CreateChild"
+        mid_mgr.destroyed_by = "DeleteChild"
+
+        # Create middle instance
+        instance = mid_mgr.create_instance("m1", {"mid_id": "m1"})
+
+        # Execute CreateWidget on the middle instance
+        instance.apply_action("CreateWidget", {"widget_id": "w1"})
+        instance.notify_sub_models("CreateWidget", {"widget_id": "w1"})
+
+        # Grandchild should now exist
+        gc_mgr = instance.get_sub_model("tag_store")
+        assert gc_mgr.has_instance("w1")
+        assert gc_mgr.get_instance("w1").state["tags"] == {}
+
+        # Execute action on grandchild
+        gc_instance = gc_mgr.get_instance("w1")
+        gc_instance.apply_action("AddTag", {"tag": "alpha"})
+        assert gc_instance.state["tags"] == {"alpha": True}
+
+        # Delete widget destroys grandchild
+        instance.apply_action("DeleteWidget", {"widget_id": "w1"})
+        instance.notify_sub_models("DeleteWidget", {"widget_id": "w1"})
+        assert not gc_mgr.has_instance("w1")
+
+    def test_nested_invariant_check(self) -> None:
+        """Invariant violations in grandchildren bubble up with qualified names."""
+        middle_spec = self.parser.parse(MIDDLE_SPEC)
+        grandchild_spec = self.parser.parse(GRANDCHILD_SPEC)
+
+        gc_template = SubModelManager(
+            name="tag_store", spec=grandchild_spec,
+            instance_var="widget_id",
+        )
+        gc_template.created_by = "CreateWidget"
+        gc_template.destroyed_by = "DeleteWidget"
+
+        mid_mgr = SubModelManager(
+            name="middle", spec=middle_spec,
+            instance_var="child_id",
+            child_templates=[gc_template],
+        )
+        mid_mgr.created_by = "CreateChild"
+        mid_mgr.destroyed_by = "DeleteChild"
+
+        # Wire into parent model
+        parent_spec = self.parser.parse(PARENT_SPEC)
+        model = ModelState(parent_spec)
+        model.initialize()
+        model.add_sub_model(mid_mgr)
+
+        # Create middle → widget → grandchild
+        model.apply_action("CreateChild", {"child_id": "m1"})
+        model.notify_sub_models("CreateChild", {"child_id": "m1"})
+        mid_instance = mid_mgr.get_instance("m1")
+        mid_instance.apply_action("CreateWidget", {"widget_id": "w1"})
+        mid_instance.notify_sub_models("CreateWidget", {"widget_id": "w1"})
+
+        # All good
+        assert model.check_all_invariants() is None
+
+        # Corrupt grandchild
+        gc_mgr = mid_instance.get_sub_model("tag_store")
+        gc_mgr.get_instance("w1")._state["tags"] = "not a dict"
+        violation = model.check_all_invariants()
+        assert violation == "middle[m1].tag_store[w1].TagsAreDict"
+
+    def test_clone_preserves_child_templates(self) -> None:
+        """Cloning a manager preserves child templates."""
+        middle_spec = self.parser.parse(MIDDLE_SPEC)
+        grandchild_spec = self.parser.parse(GRANDCHILD_SPEC)
+
+        gc_template = SubModelManager(
+            name="tag_store", spec=grandchild_spec,
+            instance_var="widget_id",
+        )
+        gc_template.created_by = "CreateWidget"
+        gc_template.destroyed_by = "DeleteWidget"
+
+        mgr = SubModelManager(
+            name="middle", spec=middle_spec,
+            instance_var="mid_id",
+            child_templates=[gc_template],
+        )
+        mgr.created_by = "CreateChild"
+        mgr.destroyed_by = "DeleteChild"
+
+        cloned = mgr.clone()
+        assert len(cloned._child_templates) == 1
+        assert cloned._child_templates[0].name == "tag_store"
+        assert cloned.name == "middle"
+        assert cloned.created_by == "CreateChild"
+        # Clone has no instances
+        assert cloned.instance_keys() == []
+
+    def test_multiple_instances_have_isolated_children(self) -> None:
+        """Each sub-model instance gets independent child managers."""
+        middle_spec = self.parser.parse(MIDDLE_SPEC)
+        grandchild_spec = self.parser.parse(GRANDCHILD_SPEC)
+
+        gc_template = SubModelManager(
+            name="tag_store", spec=grandchild_spec,
+            instance_var="widget_id",
+        )
+        gc_template.created_by = "CreateWidget"
+        gc_template.destroyed_by = "DeleteWidget"
+
+        mid_mgr = SubModelManager(
+            name="middle", spec=middle_spec,
+            instance_var="mid_id",
+            child_templates=[gc_template],
+        )
+
+        # Create two instances
+        inst1 = mid_mgr.create_instance("m1", {"mid_id": "m1"})
+        inst2 = mid_mgr.create_instance("m2", {"mid_id": "m2"})
+
+        # Create widget in inst1 only
+        inst1.apply_action("CreateWidget", {"widget_id": "w1"})
+        inst1.notify_sub_models("CreateWidget", {"widget_id": "w1"})
+
+        # inst1 has grandchild, inst2 does not
+        assert inst1.get_sub_model("tag_store").has_instance("w1")
+        assert not inst2.get_sub_model("tag_store").has_instance("w1")

@@ -73,6 +73,7 @@ class SubModelSpec:
     instance_var: str
     ready_when: str | None = None
     param_mapping: dict[str, str] | None = None
+    children: list[SubModelSpec] | None = None
 
 
 def _guard_references_nondets(guard_expr: str, nondet_vars: set[str]) -> bool:
@@ -129,59 +130,119 @@ def _make_precondition_check(
     return check
 
 
+def _has_viable_path(
+    owner: Any,
+    sm_path: list[str],
+    depth: int,
+    dynamic_nondets: list[NondetChoice],
+    guard_expr: str | None,
+) -> bool:
+    """Recursively check if any viable instance chain exists along sm_path.
+
+    At each level, checks for ready instances. At the leaf level, also checks
+    that dynamic nondet domains are non-empty and the guard is satisfied.
+    """
+    sm_name = sm_path[depth]
+    sm = owner.get_sub_model(sm_name)
+    parent_state = dict(owner._state)
+
+    ready_keys = [k for k in sm.instance_keys() if sm.is_ready(k, parent_state)]
+    if not ready_keys:
+        return False
+
+    if depth < len(sm_path) - 1:
+        # Not at leaf — recurse to next level
+        for key in ready_keys:
+            instance = sm.get_instance(key)
+            if _has_viable_path(instance, sm_path, depth + 1, dynamic_nondets, guard_expr):
+                return True
+        return False
+
+    # Leaf level — check action viability
+    for key in ready_keys:
+        instance = sm.get_instance(key)
+        inst_state = dict(instance._state)
+        all_ok = True
+
+        for nd in dynamic_nondets:
+            try:
+                domain = eval(nd.domain_expr, {"__builtins__": __builtins__}, {**inst_state, **instance.params})
+                if not list(domain):
+                    all_ok = False
+                    break
+            except Exception:
+                all_ok = False
+                break
+
+        if not all_ok:
+            continue
+
+        if guard_expr is not None:
+            try:
+                if not bool(eval(guard_expr, {"__builtins__": __builtins__}, {**inst_state, **instance.params})):
+                    continue
+            except Exception:
+                continue
+
+        return True
+
+    return False
+
+
 def _make_sub_model_precondition(
-    sm_name: str,
+    sm_path: list[str],
     action: ActionDef,
     dynamic_nondets: list[NondetChoice],
     guard_is_state_only: bool,
 ) -> Any:
-    """Create a precondition for a sub-model action.
+    """Create a precondition for a sub-model action at any nesting depth.
 
-    Checks that at least one ready instance exists, and optionally
-    checks state-only guards against instance state.
+    Checks that a viable chain of ready instances exists along sm_path,
+    with the leaf instance satisfying nondet domains and guard.
     """
     guard_expr = action.guard if guard_is_state_only else None
 
     def check(self: Any) -> bool:
-        sm = self._model.get_sub_model(sm_name)
-        parent_state = dict(self._model._state)
-
-        # Must have at least one ready instance
-        ready_keys = [k for k in sm.instance_keys() if sm.is_ready(k, parent_state)]
-        if not ready_keys:
-            return False
-
-        # Check if any ready instance has non-empty dynamic domains and satisfies guard
-        for key in ready_keys:
-            instance = sm.get_instance(key)
-            inst_state = dict(instance._state)
-            all_ok = True
-
-            for nd in dynamic_nondets:
-                try:
-                    domain = eval(nd.domain_expr, {"__builtins__": __builtins__}, {**inst_state, **instance.params})
-                    if not list(domain):
-                        all_ok = False
-                        break
-                except Exception:
-                    all_ok = False
-                    break
-
-            if not all_ok:
-                continue
-
-            if guard_expr is not None:
-                try:
-                    if not bool(eval(guard_expr, {"__builtins__": __builtins__}, {**inst_state, **instance.params})):
-                        continue
-                except Exception:
-                    continue
-
-            return True  # Found at least one viable instance
-
-        return False
+        return _has_viable_path(self._model, sm_path, 0, dynamic_nondets, guard_expr)
 
     return check
+
+
+def _create_manager(sm: SubModelSpec) -> SubModelManager:
+    """Recursively create a SubModelManager with child templates."""
+    child_templates = [_create_manager(child) for child in (sm.children or [])]
+    mgr = SubModelManager(
+        name=sm.name,
+        spec=sm.spec,
+        instance_var=sm.instance_var,
+        ready_when=sm.ready_when,
+        param_mapping=sm.param_mapping,
+        child_templates=child_templates,
+    )
+    mgr.created_by = sm.created_by
+    mgr.destroyed_by = sm.destroyed_by
+    return mgr
+
+
+def _flatten_sub_models(
+    sub_models: list[SubModelSpec],
+    parent_path: list[str] | None = None,
+) -> list[tuple[list[str], SubModelSpec]]:
+    """Flatten nested sub-models into (path, spec) pairs.
+
+    Returns e.g. [
+        (["argocd"], argocd_spec),
+        (["argocd", "app"], app_spec),
+    ]
+    """
+    parent_path = parent_path or []
+    result: list[tuple[list[str], SubModelSpec]] = []
+    for sm in sub_models:
+        path = parent_path + [sm.name]
+        result.append((path, sm))
+        if sm.children:
+            result.extend(_flatten_sub_models(sm.children, path))
+    return result
 
 
 def build_state_machine(
@@ -233,18 +294,9 @@ def build_state_machine(
         if progress is not None:
             progress.on_case_start()
 
-        # Set up sub-model managers
+        # Set up sub-model managers (recursively includes children)
         for sm in sub_models:
-            mgr = SubModelManager(
-                name=sm.name,
-                spec=sm.spec,
-                instance_var=sm.instance_var,
-                ready_when=sm.ready_when,
-                param_mapping=sm.param_mapping,
-            )
-            mgr.created_by = sm.created_by
-            mgr.destroyed_by = sm.destroyed_by
-            self._model.add_sub_model(mgr)
+            self._model.add_sub_model(_create_manager(sm))
 
     attrs["spectral_init"] = initialize()(spectral_init)
 
@@ -277,9 +329,11 @@ def build_state_machine(
         ruled = rule(**static_strategies)(method)
         attrs[action.name] = ruled
 
-    # --- Sub-model Rules ---
+    # --- Sub-model Rules (flattened from all nesting levels) ---
 
-    for sm in sub_models:
+    all_sm_paths = _flatten_sub_models(sub_models)
+
+    for sm_path, sm in all_sm_paths:
         sm_actions = [a for a in sm.spec.actions if a.name != "Init"]
 
         for action in sm_actions:
@@ -293,19 +347,20 @@ def build_state_machine(
             has_choice_guard = action.guard is not None and not guard_is_state_only
 
             method = _make_sub_model_rule(
-                sm.name, action, registry, surfaces, dynamic_nondets, has_choice_guard,
+                sm_path, action, registry, surfaces, dynamic_nondets, has_choice_guard,
                 sm_spec=sm.spec,
             )
 
             # Sub-model actions always need a precondition (instance must exist and be ready)
             sm_check = _make_sub_model_precondition(
-                sm.name, action, dynamic_nondets, guard_is_state_only,
+                sm_path, action, dynamic_nondets, guard_is_state_only,
             )
             method = precondition(sm_check)(method)
 
             ruled = rule(**static_strategies)(method)
-            # Prefix sub-model action names to avoid collisions
-            attrs[f"{sm.name}__{action.name}"] = ruled
+            # Path-based naming: argocd__app__SyncApp
+            qualified = "__".join(sm_path + [action.name])
+            attrs[qualified] = ruled
 
     # --- Invariants (parent) ---
 
@@ -313,12 +368,13 @@ def build_state_machine(
         check = _make_invariant(inv.name, include_sub_models=False)
         attrs[f"check_{inv.name}"] = invariant()(check)
 
-    # --- Invariants (sub-models) ---
+    # --- Invariants (sub-models at all nesting levels) ---
 
-    for sm in sub_models:
+    for sm_path, sm in all_sm_paths:
         for inv in sm.spec.invariants:
-            check = _make_sub_model_invariant(sm.name, inv.name)
-            attrs[f"check_{sm.name}__{inv.name}"] = invariant()(check)
+            qualified_sm = "__".join(sm_path)
+            check = _make_sub_model_invariant(sm_path, inv.name)
+            attrs[f"check_{qualified_sm}__{inv.name}"] = invariant()(check)
 
     # --- Combined invariant check ---
 
@@ -434,7 +490,7 @@ def _make_parent_rule(
 
 
 def _make_sub_model_rule(
-    sm_name: str,
+    sm_path: list[str],
     action: ActionDef,
     registry: DriverRegistry,
     surfaces: list[Surface] | None,
@@ -442,29 +498,34 @@ def _make_sub_model_rule(
     has_choice_guard: bool,
     sm_spec: FizzSpec | None = None,
 ) -> Any:
-    """Create a rule for a sub-model action.
+    """Create a rule for a sub-model action at any nesting depth.
 
-    Picks a random ready instance, resolves nondets against its state,
-    and applies the action to that instance.
+    Navigates the sm_path picking a random ready instance at each level,
+    resolves nondets against the leaf instance's state, and applies the action.
     """
 
     def method(self: Any, **kwargs: Any) -> None:
-        sm = self._model.get_sub_model(sm_name)
-        parent_state = dict(self._model._state)
+        # Navigate the path, picking random ready instances at each level
+        current: Any = self._model
+        instance = None
 
-        # Pick a random ready instance
-        ready_keys = [k for k in sm.instance_keys() if sm.is_ready(k, parent_state)]
-        assume(len(ready_keys) > 0)
-        instance_key = random.choice(ready_keys)
-        instance = sm.get_instance(instance_key)
+        for sm_name in sm_path:
+            sm = current.get_sub_model(sm_name)
+            parent_state = dict(current._state)
+            ready_keys = [k for k in sm.instance_keys() if sm.is_ready(k, parent_state)]
+            assume(len(ready_keys) > 0)
+            instance = sm.get_instance(random.choice(ready_keys))
+            current = instance
 
-        # Resolve dynamic nondets from instance state
+        leaf = instance
+
+        # Resolve dynamic nondets from leaf instance state
         for nd in dynamic_nondets:
             try:
                 domain = eval(
                     nd.domain_expr,
                     {"__builtins__": __builtins__},
-                    {**instance._state, **instance.params},
+                    {**leaf._state, **leaf.params},
                 )
                 domain_list = list(domain)
             except Exception:
@@ -473,29 +534,31 @@ def _make_sub_model_rule(
             assume(len(domain_list) > 0)
             kwargs[nd.variable] = random.choice(domain_list)
 
-        # Check choice-dependent guard against instance state
+        # Check choice-dependent guard against leaf instance state
         if has_choice_guard and action.guard is not None:
-            env = {**instance._state, **instance.params, **kwargs}
+            env = {**leaf._state, **leaf.params, **kwargs}
             try:
                 guard_ok = bool(eval(action.guard, {"__builtins__": __builtins__}, env))
             except Exception:
                 guard_ok = False
             assume(guard_ok)
 
-        # Update instance state
-        instance.apply_action(action.name, kwargs)
+        # Update leaf instance state
+        leaf.apply_action(action.name, kwargs)
         self._step_count += 1
 
-        # Record coverage and progress (use sub-model-qualified action name)
-        qualified_name = f"{sm_name}__{action.name}"
+        # Notify leaf's child sub-models of lifecycle events
+        leaf.notify_sub_models(action.name, kwargs)
+
+        # Record coverage and progress (path-qualified action name)
+        qualified_name = "__".join(sm_path + [action.name])
         if self._coverage is not None:
-            self._coverage.record(qualified_name, instance._state)
+            self._coverage.record(qualified_name, leaf._state)
         if self._progress is not None:
             self._progress.on_action(qualified_name)
 
         # Execute through real system
-        # Sub-model stubs may need instance context — pass instance params
-        stub_kwargs = {**instance.params, **kwargs}
+        stub_kwargs = {**leaf.params, **kwargs}
         _execute_stubs(action.name, stub_kwargs, registry, surfaces, self)
 
         # Verify observations if declared
@@ -503,15 +566,16 @@ def _make_sub_model_rule(
             _execute_observations(
                 observe_clauses=action.observe,
                 observables=sm_spec.observables,
-                model_name=sm_name,
-                expected_state=dict(instance._state),
+                model_name=sm_path[-1],
+                expected_state=dict(leaf._state),
                 observer_params=stub_kwargs,
                 registry=registry,
                 surfaces=surfaces,
             )
 
-    method.__name__ = f"{sm_name}__{action.name}"
-    method.__qualname__ = f"{sm_name}__{action.name}"
+    qualified = "__".join(sm_path + [action.name])
+    method.__name__ = qualified
+    method.__qualname__ = qualified
     return method
 
 
@@ -674,19 +738,55 @@ def _make_invariant(inv_name: str, include_sub_models: bool = False) -> Any:
     return check
 
 
-def _make_sub_model_invariant(sm_name: str, inv_name: str) -> Any:
-    """Create an invariant check for a specific sub-model invariant."""
+def _check_invariant_at_path(
+    owner: Any,
+    sm_path: list[str],
+    depth: int,
+    inv_name: str,
+) -> str | None:
+    """Recursively check a specific invariant across all instances at sm_path depth."""
+    sm_name = sm_path[depth]
+    sm = owner.get_sub_model(sm_name)
+
+    if depth < len(sm_path) - 1:
+        # Intermediate level — check all instances and recurse
+        for key in sm.instance_keys():
+            instance = sm.get_instance(key)
+            result = _check_invariant_at_path(instance, sm_path, depth + 1, inv_name)
+            if result is not None:
+                return f"{sm_name}[{key}].{result}"
+        return None
+
+    # Leaf level — check the specific invariant across all instances
+    for key, instance in sm.instances.items():
+        for inv in instance.spec.invariants:
+            if inv.name != inv_name:
+                continue
+            try:
+                indented = "\n".join(f"    {line}" for line in inv.body.split("\n"))
+                fn_code = f"def __inv__():\n{indented}\n"
+                globs: dict[str, Any] = {"__builtins__": __builtins__, **instance._state, **instance.params}
+                exec(fn_code, globs)
+                result = globs["__inv__"]()
+                if result is not None and not bool(result):
+                    return f"{sm_name}[{key}].{inv_name}"
+            except Exception:
+                return f"{sm_name}[{key}].{inv_name}"
+    return None
+
+
+def _make_sub_model_invariant(sm_path: list[str], inv_name: str) -> Any:
+    """Create an invariant check for a sub-model invariant at any depth."""
 
     def check(self: Any) -> None:
-        sm = self._model.get_sub_model(sm_name)
-        result = sm.check_all_invariants()
-        if result is not None:
-            instance_key, violation = result
+        violation = _check_invariant_at_path(self._model, sm_path, 0, inv_name)
+        if violation is not None:
             raise AssertionError(
-                f"Sub-model invariant '{sm_name}[{instance_key}].{violation}' "
+                f"Sub-model invariant '{violation}' "
                 f"violated after {self._step_count} steps."
             )
 
-    check.__name__ = f"check_{sm_name}__{inv_name}"
-    check.__qualname__ = f"check_{sm_name}__{inv_name}"
+    qualified = "__".join(sm_path)
+    check.__name__ = f"check_{qualified}__{inv_name}"
+    check.__qualname__ = f"check_{qualified}__{inv_name}"
     return check

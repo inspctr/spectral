@@ -237,3 +237,111 @@ stubs = "stubs.py"
         config = ProjectConfig.load(toml)
         assert config.sub_models == {}
         assert config.params == {}
+
+    def test_nested_sub_models(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "operator.fizz"
+
+[surfaces.cli]
+stubs = "operator_stubs.py"
+
+[sub_models.argocd]
+spec = "argocd.fizz"
+created_by = "CreateArgoCD"
+destroyed_by = "DeleteArgoCD"
+instance_var = "instance_name"
+
+[sub_models.argocd.surfaces.cli]
+stubs = "argocd_stubs.py"
+
+[sub_models.argocd.sub_models.app]
+spec = "app.fizz"
+created_by = "CreateApp"
+destroyed_by = "DeleteApp"
+instance_var = "app_name"
+ready_when = "apps[app_name]['status'] == 'Synced'"
+params = {namespace = "ns"}
+
+[sub_models.argocd.sub_models.app.surfaces.cli]
+stubs = "app_stubs.py"
+""")
+
+        config = ProjectConfig.load(toml)
+        assert "argocd" in config.sub_models
+
+        argocd = config.sub_models["argocd"]
+        assert "app" in argocd.sub_models
+
+        app = argocd.sub_models["app"]
+        assert app.spec == "app.fizz"
+        assert app.created_by == "CreateApp"
+        assert app.destroyed_by == "DeleteApp"
+        assert app.instance_var == "app_name"
+        assert app.ready_when == "apps[app_name]['status'] == 'Synced'"
+        assert app.param_mapping == {"namespace": "ns"}
+        assert "cli" in app.surfaces
+        assert app.surfaces["cli"].stubs == "app_stubs.py"
+
+    def test_duplicate_sub_model_names_raises(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "operator.fizz"
+
+[surfaces.cli]
+stubs = "stubs.py"
+
+[sub_models.child]
+spec = "child.fizz"
+created_by = "Create"
+destroyed_by = "Delete"
+instance_var = "name"
+
+[sub_models.child.sub_models.child]
+spec = "grandchild.fizz"
+created_by = "CreateInner"
+destroyed_by = "DeleteInner"
+instance_var = "inner_name"
+""")
+
+        with pytest.raises(ValueError, match="Duplicate sub-model name 'child'"):
+            ProjectConfig.load(toml)
+
+    def test_deeply_nested_sub_models(self, tmp_path):
+        """Three levels of nesting."""
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "root.fizz"
+
+[surfaces.cli]
+stubs = "root_stubs.py"
+
+[sub_models.level1]
+spec = "l1.fizz"
+created_by = "CreateL1"
+destroyed_by = "DeleteL1"
+instance_var = "l1_id"
+
+[sub_models.level1.sub_models.level2]
+spec = "l2.fizz"
+created_by = "CreateL2"
+destroyed_by = "DeleteL2"
+instance_var = "l2_id"
+
+[sub_models.level1.sub_models.level2.sub_models.level3]
+spec = "l3.fizz"
+created_by = "CreateL3"
+destroyed_by = "DeleteL3"
+instance_var = "l3_id"
+""")
+
+        config = ProjectConfig.load(toml)
+        l1 = config.sub_models["level1"]
+        l2 = l1.sub_models["level2"]
+        l3 = l2.sub_models["level3"]
+        assert l3.spec == "l3.fizz"
+        assert l3.created_by == "CreateL3"
+        assert l3.instance_var == "l3_id"

@@ -348,3 +348,84 @@ action SetX:
         machine_cls = build_state_machine(spec, registry, surfaces=[Surface.CLI])
         result = _run_machine(machine_cls, max_examples=20, steps=5)
         assert result.wasSuccessful()
+
+
+class TestNestedSubModels:
+    """Test builder with nested sub-models (parent → child → grandchild)."""
+
+    def test_nested_model_only(self) -> None:
+        """Three-level nesting runs without errors in model-only mode."""
+        from spectral.explorer.builder import SubModelSpec
+
+        parser = FizzParser()
+
+        root_spec = parser.parse("""\
+action Init:
+    containers = {}
+
+action CreateContainer:
+    any cid in ["c1", "c2"]:
+        if cid not in containers:
+            containers[cid] = {"status": "ready"}
+
+action DeleteContainer:
+    any cid in containers:
+        del containers[cid]
+""")
+
+        mid_spec = parser.parse("""\
+action Init:
+    items = {}
+
+action AddItem:
+    any iid in ["i1", "i2"]:
+        if iid not in items:
+            items[iid] = {"ready": True}
+
+action RemoveItem:
+    any iid in items:
+        del items[iid]
+
+always assertion ItemsAreDict:
+    return isinstance(items, dict)
+""")
+
+        leaf_spec = parser.parse("""\
+action Init:
+    tags = set()
+
+action Tag:
+    any t in ["a", "b"]:
+        tags = tags | {t}
+
+action Untag:
+    any t in tags:
+        tags = tags - {t}
+
+always assertion TagsAreSet:
+    return isinstance(tags, set)
+""")
+
+        sub_models = [
+            SubModelSpec(
+                name="container",
+                spec=mid_spec,
+                created_by="CreateContainer",
+                destroyed_by="DeleteContainer",
+                instance_var="cid",
+                children=[
+                    SubModelSpec(
+                        name="leaf",
+                        spec=leaf_spec,
+                        created_by="AddItem",
+                        destroyed_by="RemoveItem",
+                        instance_var="iid",
+                    ),
+                ],
+            ),
+        ]
+
+        registry = DriverRegistry()
+        machine_cls = build_state_machine(root_spec, registry, sub_models=sub_models)
+        result = _run_machine(machine_cls, max_examples=30, steps=10)
+        assert result.wasSuccessful()
