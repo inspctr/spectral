@@ -37,9 +37,17 @@ created_by = "EnableAppRollout"
 destroyed_by = ["DisableAppRollout", "DeleteApplication", "DeleteApplicationNonCascade"]
 instance_var = "app_name"
 
+[sub_models.argocd.sub_models.app_rollout.surfaces.cli]
+stubs = "app_rollout_stubs.py"
+binary = "oc"
+
 # Per-app image updater sub-model (nested under argocd)
 [sub_models.argocd.sub_models.app_image_update]
 spec = "app_image_update.fizz"
 created_by = "EnableImageUpdater"
 destroyed_by = ["DisableImageUpdater", "DeleteApplication", "DeleteApplicationNonCascade"]
 instance_var = "app_name"
+
+[sub_models.argocd.sub_models.app_image_update.surfaces.cli]
+stubs = "app_image_update_stubs.py"
+binary = "oc"
