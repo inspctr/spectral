@@ -345,3 +345,43 @@ instance_var = "l3_id"
         assert l3.spec == "l3.fizz"
         assert l3.created_by == "CreateL3"
         assert l3.instance_var == "l3_id"
+
+    def test_destroyed_by_list(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "operator.fizz"
+
+[surfaces.cli]
+stubs = "stubs.py"
+
+[sub_models.rollout]
+spec = "rollout.fizz"
+created_by = "EnableRollout"
+destroyed_by = ["DisableRollout", "DeleteApp"]
+instance_var = "app_name"
+""")
+
+        config = ProjectConfig.load(toml)
+        sm = config.sub_models["rollout"]
+        assert sm.destroyed_by == ["DisableRollout", "DeleteApp"]
+
+    def test_destroyed_by_string(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "operator.fizz"
+
+[surfaces.cli]
+stubs = "stubs.py"
+
+[sub_models.child]
+spec = "child.fizz"
+created_by = "Create"
+destroyed_by = "Delete"
+instance_var = "name"
+""")
+
+        config = ProjectConfig.load(toml)
+        sm = config.sub_models["child"]
+        assert sm.destroyed_by == "Delete"

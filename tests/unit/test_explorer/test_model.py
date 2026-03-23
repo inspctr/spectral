@@ -573,3 +573,58 @@ class TestNestedSubModels:
         # inst1 has grandchild, inst2 does not
         assert inst1.get_sub_model("tag_store").has_instance("w1")
         assert not inst2.get_sub_model("tag_store").has_instance("w1")
+
+
+class TestDestroyedByList:
+    """Tests for destroyed_by as a list of action names."""
+
+    def setup_method(self) -> None:
+        self.parser = FizzParser()
+
+    def test_destroyed_by_list(self) -> None:
+        parent_spec = self.parser.parse(PARENT_SPEC)
+        child_spec = self.parser.parse(CHILD_SPEC)
+
+        model = ModelState(parent_spec)
+        model.initialize()
+
+        mgr = SubModelManager(
+            name="child", spec=child_spec,
+            instance_var="child_id",
+        )
+        mgr.created_by = "CreateChild"
+        mgr.destroyed_by = ["DeleteChild", "CreateChild"]  # list form
+        model.add_sub_model(mgr)
+
+        # Create
+        model.apply_action("CreateChild", {"child_id": "c1"})
+        model.notify_sub_models("CreateChild", {"child_id": "c1"})
+        assert mgr.has_instance("c1")
+
+        # Destroy via second action in the list
+        model.apply_action("DeleteChild", {"child_id": "c1"})
+        model.notify_sub_models("DeleteChild", {"child_id": "c1"})
+        assert not mgr.has_instance("c1")
+
+    def test_destroyed_by_string_still_works(self) -> None:
+        parent_spec = self.parser.parse(PARENT_SPEC)
+        child_spec = self.parser.parse(CHILD_SPEC)
+
+        model = ModelState(parent_spec)
+        model.initialize()
+
+        mgr = SubModelManager(
+            name="child", spec=child_spec,
+            instance_var="child_id",
+        )
+        mgr.created_by = "CreateChild"
+        mgr.destroyed_by = "DeleteChild"  # string form (backward compat)
+        model.add_sub_model(mgr)
+
+        model.apply_action("CreateChild", {"child_id": "c1"})
+        model.notify_sub_models("CreateChild", {"child_id": "c1"})
+        assert mgr.has_instance("c1")
+
+        model.apply_action("DeleteChild", {"child_id": "c1"})
+        model.notify_sub_models("DeleteChild", {"child_id": "c1"})
+        assert not mgr.has_instance("c1")

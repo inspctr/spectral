@@ -69,7 +69,7 @@ class SubModelSpec:
     name: str
     spec: FizzSpec
     created_by: str
-    destroyed_by: str
+    destroyed_by: str | list[str]
     instance_var: str
     ready_when: str | None = None
     param_mapping: dict[str, str] | None = None
@@ -275,7 +275,9 @@ def build_state_machine(
     lifecycle_actions: dict[str, list[str]] = {}  # action_name -> [sm_name, ...]
     for sm in sub_models:
         lifecycle_actions.setdefault(sm.created_by, []).append(sm.name)
-        lifecycle_actions.setdefault(sm.destroyed_by, []).append(sm.name)
+        destroyed = sm.destroyed_by if isinstance(sm.destroyed_by, list) else [sm.destroyed_by]
+        for d in destroyed:
+            lifecycle_actions.setdefault(d, []).append(sm.name)
 
     # --- Initialize ---
 

@@ -111,7 +111,7 @@ class SubModelInstance:
                 continue
             if action_name == sm.created_by and not sm.has_instance(instance_key):
                 sm.create_instance(instance_key, choices)
-            elif action_name == sm.destroyed_by and sm.has_instance(instance_key):
+            elif sm._matches_destroyed_by(action_name) and sm.has_instance(instance_key):
                 sm.destroy_instance(instance_key)
 
     def check_invariants(self) -> str | None:
@@ -181,6 +181,13 @@ class SubModelManager:
 
     def get_instance(self, key: str) -> SubModelInstance:
         return self._instances[key]
+
+    def _matches_destroyed_by(self, action_name: str) -> bool:
+        """Check if action_name matches destroyed_by (str or list)."""
+        destroyed = getattr(self, "destroyed_by", "")
+        if isinstance(destroyed, list):
+            return action_name in destroyed
+        return action_name == destroyed
 
     def clone(self) -> SubModelManager:
         """Create a fresh manager with same config but no instances.
@@ -352,7 +359,7 @@ class ModelState:
 
             if action_name == sm.created_by and not sm.has_instance(instance_key):
                 sm.create_instance(instance_key, choices)
-            elif action_name == sm.destroyed_by and sm.has_instance(instance_key):
+            elif sm._matches_destroyed_by(action_name) and sm.has_instance(instance_key):
                 sm.destroy_instance(instance_key)
 
     def check_invariants(self) -> str | None:

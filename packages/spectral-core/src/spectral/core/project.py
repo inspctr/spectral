@@ -67,7 +67,7 @@ class SubModelConfig:
     name: str
     spec: str
     created_by: str
-    destroyed_by: str
+    destroyed_by: str | list[str]
     instance_var: str
     ready_when: str | None = None
     params: dict[str, str] = field(default_factory=dict)
@@ -182,7 +182,7 @@ def _parse_sub_models(
             name=sm_name,
             spec=sm_spec,
             created_by=sm_data.get("created_by", ""),
-            destroyed_by=sm_data.get("destroyed_by", ""),
+            destroyed_by=sm_data.get("destroyed_by", ""),  # str or list[str]
             instance_var=sm_data.get("instance_var", ""),
             ready_when=sm_data.get("ready_when"),
             params=dict(sm_data.get("params", {})),
