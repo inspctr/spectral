@@ -30,12 +30,16 @@ stubs = "argocd_stubs.py"
 binary = "oc"
 # server_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
 
-# Uncomment when API stubs are implemented:
-# [sub_models.argocd.surfaces.api]
-# stubs = "argocd_api_stubs.py"
-# server_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
+# Per-app rollout sub-model (nested under argocd)
+[sub_models.argocd.sub_models.app_rollout]
+spec = "app_rollout.fizz"
+created_by = "EnableAppRollout"
+destroyed_by = ["DisableAppRollout", "DeleteApplication", "DeleteApplicationNonCascade"]
+instance_var = "app_name"
 
-# Uncomment when UI stubs are implemented:
-# [sub_models.argocd.surfaces.ui]
-# stubs = "argocd_ui_stubs.py"
-# url_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
+# Per-app image updater sub-model (nested under argocd)
+[sub_models.argocd.sub_models.app_image_update]
+spec = "app_image_update.fizz"
+created_by = "EnableImageUpdater"
+destroyed_by = ["DisableImageUpdater", "DeleteApplication", "DeleteApplicationNonCascade"]
+instance_var = "app_name"

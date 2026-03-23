@@ -1,0 +1,275 @@
+# spec: app_image_update.fizz
+#
+# Per-application Image Updater sub-model.
+#
+# Models a single ArgoCD Image Updater configuration for one application.
+# Instantiated per-app by the parent (argocd_instance.fizz) when image
+# updating is enabled on an application.
+#
+# Receives read-only params from parent:
+#   - app_name: name of the application this updater manages
+#
+# Covers:
+#   - Update strategy (semver, newest-build, alphabetical, digest)
+#   - Write-back methods (argocd API vs git commit)
+#   - Registry lifecycle (available, unavailable, rate-limited)
+#   - Registry image publishing and discovery
+#   - Credential lifecycle (valid, expired, auth error)
+#   - Poll/reconciliation loop and update detection
+#   - Git write-back with conflict handling
+#   - Enable/disable toggle
+#
+# Standalone usage: set app_name param or let Init default it.
+#
+# The parent's gateway actions handle:
+#   - Propagating write-back results to the application (sync trigger)
+#   - Coordinating with rollout sub-model when image changes
+#
+# Key invariants ensure:
+#   - Disabled updater never has active poll results
+#   - Credential status is always valid
+#   - Write-back only happens after update detection
+
+# =============================================================================
+# State
+# =============================================================================
+
+# Updater configuration
+update_strategy = "semver"
+write_back_method = "argocd"
+constraint = "~1.x"
+enabled = True
+
+# Registry state (per-updater view)
+registry_name = None
+registry_images = ["v1"]
+registry_available = True
+registry_rate_limited = False
+
+# Credential state
+credential_status = "valid"
+
+# Poll/reconciliation state
+last_poll_result = None
+detected_image = None
+
+# Git write-back state
+git_repo_configured = False
+git_has_conflict = False
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    update_strategy = "semver"
+    write_back_method = "argocd"
+    constraint = "~1.x"
+    enabled = True
+    registry_name = None
+    registry_images = ["v1"]
+    registry_available = True
+    registry_rate_limited = False
+    credential_status = "valid"
+    last_poll_result = None
+    detected_image = None
+    git_repo_configured = False
+    git_has_conflict = False
+
+# =============================================================================
+# Configuration
+# =============================================================================
+
+action SetUpdateStrategy:
+    """Change the image update strategy."""
+    any strategy in ["semver", "newest-build", "alphabetical", "digest"]:
+        update_strategy = strategy
+
+action SetWriteBackMethod:
+    """Change the write-back method."""
+    any method in ["argocd", "git"]:
+        write_back_method = method
+        if method == "git":
+            if not git_repo_configured:
+                git_repo_configured = True
+                git_has_conflict = False
+
+action SetConstraint:
+    """Change the version constraint."""
+    any new_constraint in ["~1.x", "~2.x", ">=1.0.0", "*"]:
+        constraint = new_constraint
+
+action DisableUpdater:
+    """Disable the image updater."""
+    if enabled:
+        enabled = False
+        last_poll_result = None
+        detected_image = None
+
+action EnableUpdater:
+    """Re-enable the image updater."""
+    if not enabled:
+        enabled = True
+
+# =============================================================================
+# Registry Management
+# =============================================================================
+
+action ConfigureRegistry:
+    """Assign or change the registry."""
+    any reg_name in ["docker.io", "quay.io", "ghcr.io"]:
+        registry_name = reg_name
+        registry_images = ["v1"]
+        registry_available = True
+        registry_rate_limited = False
+
+action RegistryPublishImage:
+    """A new image tag is published to the registry."""
+    any new_tag in ["v1.1", "v1.2", "v2", "v2.1", "v3"]:
+        if registry_name is not None:
+            if registry_available:
+                if new_tag not in registry_images:
+                    registry_images.append(new_tag)
+
+action RegistryBecomeUnavailable:
+    """Registry goes down or becomes unreachable."""
+    if registry_name is not None:
+        if registry_available:
+            registry_available = False
+
+action RegistryRecover:
+    """Registry recovers from unavailability."""
+    if registry_name is not None:
+        if not registry_available:
+            registry_available = True
+
+action RegistryRateLimit:
+    """Registry rate-limits the image updater."""
+    if registry_name is not None:
+        if registry_available:
+            if not registry_rate_limited:
+                registry_rate_limited = True
+
+action RegistryRateLimitClear:
+    """Rate limit window expires."""
+    if registry_rate_limited:
+        registry_rate_limited = False
+
+# =============================================================================
+# Credential Management
+# =============================================================================
+
+action CredentialExpire:
+    """Registry credentials expire."""
+    if credential_status == "valid":
+        credential_status = "expired"
+
+action CredentialRefresh:
+    """Credentials are refreshed (manually or via rotation)."""
+    if credential_status in ("expired", "auth_error"):
+        credential_status = "valid"
+
+# =============================================================================
+# Git Repository (for git write-back)
+# =============================================================================
+
+action ExternalGitCommit:
+    """Someone else pushes to the git repo, potentially causing conflicts."""
+    if git_repo_configured:
+        git_has_conflict = True
+
+action GitConflictResolve:
+    """Conflict resolved on next fetch cycle."""
+    if git_has_conflict:
+        git_has_conflict = False
+
+# =============================================================================
+# Poll / Reconciliation Loop
+# =============================================================================
+
+action PollRegistry:
+    """Image updater polls registry for new images."""
+    if enabled:
+        if registry_name is not None:
+            if not registry_available:
+                last_poll_result = "registry_unavailable"
+                detected_image = None
+            elif registry_rate_limited:
+                last_poll_result = "rate_limited"
+                detected_image = None
+            elif credential_status != "valid":
+                last_poll_result = "auth_error"
+                credential_status = "auth_error"
+                detected_image = None
+            else:
+                # Successful poll — check for new images
+                if len(registry_images) > 0:
+                    candidate = registry_images[len(registry_images) - 1]
+                    # In nested mode, parent compares against app's current image
+                    # In standalone mode, we just detect the latest
+                    last_poll_result = "update_available"
+                    detected_image = candidate
+                else:
+                    last_poll_result = "up_to_date"
+                    detected_image = None
+
+action WriteBackArgoCD:
+    """Write back via ArgoCD API (imperative).
+    Parent's gateway action will propagate to the application."""
+    if write_back_method == "argocd":
+        if last_poll_result == "update_available":
+            if detected_image is not None:
+                last_poll_result = "write_back_success"
+
+action WriteBackGit:
+    """Write back via git commit (declarative).
+    Parent's gateway action will propagate to the application."""
+    if write_back_method == "git":
+        if last_poll_result == "update_available":
+            if detected_image is not None:
+                if git_repo_configured:
+                    if not git_has_conflict:
+                        last_poll_result = "write_back_success"
+                    else:
+                        last_poll_result = "git_conflict"
+                        detected_image = None
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion ValidUpdateStrategy:
+    """Update strategy is always a known value."""
+    return update_strategy in {"semver", "newest-build", "alphabetical", "digest"}
+
+always assertion ValidWriteBackMethod:
+    """Write-back method is always a known value."""
+    return write_back_method in {"argocd", "git"}
+
+always assertion ValidCredentialStatus:
+    """Credential status is always a known value."""
+    return credential_status in {"valid", "expired", "auth_error"}
+
+always assertion ValidPollResult:
+    """Poll result is always None or a known value."""
+    valid = {None, "update_available", "up_to_date", "write_back_success",
+             "registry_unavailable", "rate_limited", "auth_error", "git_conflict"}
+    return last_poll_result in valid
+
+always assertion DisabledNoActiveResults:
+    """A disabled updater should not have active poll results."""
+    if not enabled:
+        return last_poll_result is None
+    return True
+
+always assertion WriteBackRequiresDetection:
+    """Write-back success only follows update detection."""
+    if last_poll_result == "write_back_success":
+        return detected_image is not None
+    return True
+
+always assertion GitConflictRequiresRepo:
+    """Git conflict only possible when git repo is configured."""
+    if git_has_conflict:
+        return git_repo_configured
+    return True

@@ -1,0 +1,403 @@
+# spec: app_rollout.fizz
+#
+# Per-application Argo Rollout sub-model.
+#
+# Models a single rollout attached to one ArgoCD Application.
+# Instantiated per-app by the parent (argocd_instance.fizz) when
+# rollout is enabled on an application.
+#
+# Receives read-only params from parent:
+#   - app_name: name of the application this rollout belongs to
+#
+# Covers:
+#   - Rollout lifecycle (Healthy, Progressing, Paused, Degraded)
+#   - Canary strategy (setWeight steps, pause steps, inline analysis)
+#   - Blue-Green strategy (preview scale-up, promotion gate, active switch)
+#   - AnalysisRun lifecycle (Pending, Running, Successful, Failed, Inconclusive)
+#   - Background analysis (concurrent with canary steps)
+#   - Abort and rollback behavior
+#   - ReplicaSet tracking (stable/canary readiness, traffic weight)
+#   - Manual and automatic promotion
+#
+# Standalone usage: set app_name param or let Init default it.
+#
+# Key invariants ensure:
+#   - Traffic never goes to unready canary
+#   - Abort always returns traffic to stable
+#   - Degraded state is always recoverable
+#   - Healthy means image matches stable
+
+# =============================================================================
+# State
+# =============================================================================
+
+# Rollout core state
+phase = "Healthy"
+strategy = "canary"
+image = "v1"
+stable_image = "v1"
+canary_weight = 0
+current_step = 0
+total_steps = 3
+pause_reason = None
+auto_promotion = True
+
+# ReplicaSet tracking (simplified — no separate RS dict for single rollout)
+stable_rs_ready = True
+canary_rs_ready = False
+has_preview_rs = False
+
+# Analysis state
+analysis_status = None          # None, "Running", "Successful", "Failed", "Inconclusive"
+has_background_analysis = False
+bg_analysis_status = None       # None, "Running", "Successful", "Failed"
+inline_analysis_count = 0
+
+# Traffic management
+has_traffic_mgmt = False
+
+# =============================================================================
+# Init
+# =============================================================================
+
+action Init:
+    phase = "Healthy"
+    strategy = "canary"
+    image = "v1"
+    stable_image = "v1"
+    canary_weight = 0
+    current_step = 0
+    total_steps = 3
+    pause_reason = None
+    auto_promotion = True
+    stable_rs_ready = True
+    canary_rs_ready = False
+    has_preview_rs = False
+    analysis_status = None
+    has_background_analysis = False
+    bg_analysis_status = None
+    inline_analysis_count = 0
+    has_traffic_mgmt = False
+
+# =============================================================================
+# Image Update (gateway from parent)
+# =============================================================================
+
+action TriggerRollout:
+    """Parent triggers a rollout with a new image.
+    Called by the parent's gateway action when a sync detects a new image."""
+    any new_image in ["v2", "v3", "v4"]:
+        if image != new_image:
+            if phase == "Healthy":
+                image = new_image
+                phase = "Progressing"
+                current_step = 0
+                canary_weight = 0
+                canary_rs_ready = False
+                has_preview_rs = True
+                analysis_status = None
+                has_background_analysis = False
+                bg_analysis_status = None
+                inline_analysis_count = 0
+            elif phase == "Degraded":
+                # Recovery from degraded — new rollout starts
+                image = new_image
+                phase = "Progressing"
+                current_step = 0
+                canary_weight = 0
+                canary_rs_ready = False
+                has_preview_rs = True
+                analysis_status = None
+                has_background_analysis = False
+                bg_analysis_status = None
+                inline_analysis_count = 0
+
+action RestartRollout:
+    """New image arrives during an active rollout — restart progression.
+    Called by parent when sync detects a new image while rollout is active."""
+    any new_image in ["v2", "v3", "v4"]:
+        if image != new_image:
+            if phase in ("Progressing", "Paused"):
+                image = new_image
+                phase = "Progressing"
+                current_step = 0
+                canary_weight = 0
+                canary_rs_ready = False
+                has_preview_rs = True
+                pause_reason = None
+                analysis_status = None
+                has_background_analysis = False
+                bg_analysis_status = None
+                inline_analysis_count = 0
+
+# =============================================================================
+# Configuration
+# =============================================================================
+
+action SetStrategy:
+    """Change rollout strategy. Only when Healthy."""
+    any new_strategy in ["canary", "bluegreen"]:
+        if phase == "Healthy":
+            strategy = new_strategy
+
+action SetAutoPromotion:
+    """Toggle auto-promotion for blue-green rollouts."""
+    any enabled in [True, False]:
+        auto_promotion = enabled
+
+action SetTrafficManagement:
+    """Enable or disable traffic management (Istio, ALB, etc.)."""
+    any enabled in [True, False]:
+        if phase == "Healthy":
+            has_traffic_mgmt = enabled
+
+# =============================================================================
+# Canary Progression
+# =============================================================================
+
+action ScaleUpCanaryRS:
+    """Scale up the canary ReplicaSet."""
+    if strategy == "canary":
+        if phase == "Progressing":
+            if has_preview_rs:
+                if not canary_rs_ready:
+                    canary_rs_ready = True
+
+action CanarySetWeight:
+    """Execute a setWeight canary step — shift traffic to canary."""
+    any weight in [25, 50, 75, 100]:
+        if strategy == "canary":
+            if phase == "Progressing":
+                if canary_rs_ready:
+                    if current_step < total_steps:
+                        canary_weight = weight
+                        current_step = current_step + 1
+
+action CanaryPause:
+    """Execute a pause canary step — halt progression."""
+    if strategy == "canary":
+        if phase == "Progressing":
+            if canary_rs_ready:
+                if current_step < total_steps:
+                    phase = "Paused"
+                    pause_reason = "CanaryPauseStep"
+                    current_step = current_step + 1
+
+action CanaryTimedResume:
+    """A timed pause duration expires — resume progression."""
+    if phase == "Paused":
+        if pause_reason == "CanaryPauseStep":
+            phase = "Progressing"
+            pause_reason = None
+
+action CanaryInlineAnalysis:
+    """Execute an inline analysis step — blocks until analysis completes."""
+    if strategy == "canary":
+        if phase == "Progressing":
+            if canary_rs_ready:
+                if current_step < total_steps:
+                    if analysis_status is None:
+                        analysis_status = "Pending"
+                        current_step = current_step + 1
+                        inline_analysis_count = inline_analysis_count + 1
+
+action CanaryPromote:
+    """Promote canary to stable after all steps complete."""
+    if strategy == "canary":
+        if phase == "Progressing":
+            if current_step >= total_steps:
+                if canary_rs_ready:
+                    # No pending analyses
+                    if analysis_status is None:
+                        stable_image = image
+                        canary_weight = 0
+                        phase = "Healthy"
+                        stable_rs_ready = True
+                        canary_rs_ready = False
+                        has_preview_rs = False
+                        has_background_analysis = False
+                        bg_analysis_status = None
+
+# =============================================================================
+# Blue-Green Progression
+# =============================================================================
+
+action BlueGreenScaleUpPreview:
+    """Scale up the preview ReplicaSet for a blue-green rollout."""
+    if strategy == "bluegreen":
+        if phase == "Progressing":
+            if has_preview_rs:
+                if not canary_rs_ready:
+                    canary_rs_ready = True
+
+action BlueGreenPromotionGate:
+    """Blue-green rollout reaches promotion gate — pause if manual."""
+    if strategy == "bluegreen":
+        if phase == "Progressing":
+            if canary_rs_ready:
+                if not auto_promotion:
+                    phase = "Paused"
+                    pause_reason = "BlueGreenPause"
+
+action BlueGreenSwitchActive:
+    """Switch the active service to the new ReplicaSet (traffic cutover)."""
+    if strategy == "bluegreen":
+        promoted = False
+        if phase == "Progressing":
+            if auto_promotion:
+                promoted = True
+        if phase == "Paused":
+            if pause_reason == "BlueGreenPause":
+                promoted = True
+        if promoted:
+            if canary_rs_ready:
+                stable_image = image
+                stable_rs_ready = True
+                phase = "Healthy"
+                pause_reason = None
+                has_preview_rs = False
+                canary_rs_ready = False
+
+# =============================================================================
+# Analysis Lifecycle
+# =============================================================================
+
+action AnalysisStart:
+    """Pending analysis starts taking measurements."""
+    if analysis_status == "Pending":
+        analysis_status = "Running"
+
+action AnalysisComplete:
+    """Analysis reaches a terminal state."""
+    any outcome in ["Successful", "Failed", "Inconclusive"]:
+        if analysis_status == "Running":
+            if outcome == "Successful":
+                analysis_status = None
+            elif outcome == "Failed":
+                # Abort rollout
+                analysis_status = "Failed"
+                phase = "Degraded"
+                pause_reason = None
+                canary_weight = 0
+                canary_rs_ready = False
+                has_preview_rs = False
+                has_background_analysis = False
+                bg_analysis_status = None
+                # Revert to stable image
+                image = stable_image
+            elif outcome == "Inconclusive":
+                analysis_status = "Inconclusive"
+                phase = "Paused"
+                pause_reason = "InconclusiveAnalysis"
+
+# =============================================================================
+# Background Analysis
+# =============================================================================
+
+action StartBackgroundAnalysis:
+    """Start a background analysis that runs concurrently with canary steps."""
+    if strategy == "canary":
+        if phase == "Progressing":
+            if not has_background_analysis:
+                has_background_analysis = True
+                bg_analysis_status = "Running"
+
+action BackgroundAnalysisComplete:
+    """Background analysis reaches a terminal state."""
+    any outcome in ["Successful", "Failed"]:
+        if bg_analysis_status == "Running":
+            bg_analysis_status = outcome
+            if outcome == "Failed":
+                # Abort rollout
+                phase = "Degraded"
+                pause_reason = None
+                canary_weight = 0
+                canary_rs_ready = False
+                has_preview_rs = False
+                analysis_status = None
+                image = stable_image
+
+# =============================================================================
+# Abort and Recovery
+# =============================================================================
+
+action ManualAbort:
+    """User manually aborts a rollout in progress."""
+    if phase in ("Progressing", "Paused"):
+        phase = "Degraded"
+        pause_reason = None
+        canary_weight = 0
+        canary_rs_ready = False
+        has_preview_rs = False
+        has_background_analysis = False
+        bg_analysis_status = None
+        analysis_status = None
+        image = stable_image
+
+action ManualPromote:
+    """User manually promotes a paused rollout."""
+    if phase == "Paused":
+        if pause_reason in ("CanaryPauseStep", "BlueGreenPause", "InconclusiveAnalysis"):
+            phase = "Progressing"
+            pause_reason = None
+            if analysis_status == "Inconclusive":
+                analysis_status = None
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion ValidPhase:
+    """Rollout phase is always one of the known values."""
+    return phase in {"Healthy", "Progressing", "Paused", "Degraded"}
+
+always assertion ValidStrategy:
+    """Strategy is canary or bluegreen."""
+    return strategy in {"canary", "bluegreen"}
+
+always assertion HealthyMeansStable:
+    """A healthy rollout's image must equal its stable image."""
+    if phase == "Healthy":
+        return image == stable_image
+    return True
+
+always assertion DegradedNoTraffic:
+    """A degraded rollout must have canary weight at 0."""
+    if phase == "Degraded":
+        return canary_weight == 0
+    return True
+
+always assertion NoTrafficToUnreadyCanary:
+    """Canary weight must be 0 when canary RS is not ready."""
+    if canary_weight > 0:
+        return canary_rs_ready
+    return True
+
+always assertion ValidPauseReason:
+    """If paused, must have a valid pause reason. If not paused, no reason."""
+    valid_reasons = {"CanaryPauseStep", "BlueGreenPause", "InconclusiveAnalysis"}
+    if phase == "Paused":
+        return pause_reason in valid_reasons
+    return pause_reason is None
+
+always assertion StepBounds:
+    """Current step never exceeds total steps."""
+    return 0 <= current_step <= total_steps
+
+always assertion CanaryWeightOnlyDuringActive:
+    """Canary weight > 0 only when rollout is Progressing or Paused."""
+    if canary_weight > 0:
+        return phase in ("Progressing", "Paused")
+    return True
+
+always assertion BackgroundAnalysisOnlyDuringActive:
+    """Background analysis Running only when rollout is Progressing or Paused."""
+    if bg_analysis_status == "Running":
+        return phase in ("Progressing", "Paused")
+    return True
+
+always assertion AnalysisOnlyDuringActiveRollout:
+    """Inline analysis can only be Pending/Running during active rollout."""
+    if analysis_status in ("Pending", "Running"):
+        return phase in ("Progressing", "Paused")
+    return True

@@ -7,6 +7,10 @@
 #   - instance_name: name of this ArgoCD instance
 #   - namespace: namespace where this instance lives
 #
+# Sub-models (per-application):
+#   - app_rollout: per-app Argo Rollout (created by EnableAppRollout)
+#   - app_image_update: per-app Image Updater (created by EnableImageUpdater)
+#
 # Covers:
 #   - Instance configuration (HA, SSO, RBAC, scaling, notifications, admin)
 #   - AppProject management (create, restrict sources/destinations, sync windows, delete)
@@ -16,6 +20,17 @@
 #   - ApplicationSets (template-based app generation)
 #   - Orphaned resource monitoring
 #   - Cascade vs non-cascade deletion
+#   - Gateway actions for cross-model interactions:
+#     * Image updater write-back → application sync → rollout trigger
+#     * Rollout completion/abort → application health update
+#
+# Cross-model interaction points (gateway actions):
+#   - ImageUpdaterAppliesUpdate: propagates detected image to app, triggers sync
+#   - RolloutCompletes: rollout sub-model signals promotion, updates app health
+#   - RolloutAborts: rollout sub-model signals abort, reverts app image
+#
+# These gateway actions bridge sub-model state changes to the parent application
+# dict, since sub-models cannot directly read parent or sibling state.
 
 # =============================================================================
 # State
@@ -56,7 +71,10 @@ app_projects = {}
 #                             has_presync_hook, has_postsync_hook,
 #                             has_syncfail_hook, hook_status,
 #                             sources_count, tracking_method,
-#                             managed_resources_count}
+#                             managed_resources_count,
+#                             image, desired_image,
+#                             uses_rollout, rollout_strategy,
+#                             managed_by_updater}
 applications = {}
 
 # ApplicationSets: appset_name -> {project, template_app_name, generator_type,
@@ -187,8 +205,7 @@ action DeleteAppProject:
 # =============================================================================
 
 action AddAllowWindow:
-    """Add an allow sync window to a project. Allow windows permit syncs
-    only during active periods."""
+    """Add an allow sync window to a project."""
     any project_name in app_projects:
         any manual_sync in [True, False]:
             if project_name != "default":
@@ -199,8 +216,7 @@ action AddAllowWindow:
                     }
 
 action AddDenyWindow:
-    """Add a deny sync window to a project. Deny windows block syncs
-    and override allow windows."""
+    """Add a deny sync window to a project."""
     any project_name in app_projects:
         any manual_sync in [True, False]:
             if project_name != "default":
@@ -211,7 +227,7 @@ action AddDenyWindow:
                     }
 
 action ActivateAllowWindow:
-    """Simulate an allow sync window becoming active (cron fires)."""
+    """Simulate an allow sync window becoming active."""
     any project_name in app_projects:
         if app_projects[project_name]["allow_window"] is not None:
             if not app_projects[project_name]["allow_window"]["active"]:
@@ -225,7 +241,7 @@ action DeactivateAllowWindow:
                 app_projects[project_name]["allow_window"]["active"] = False
 
 action ActivateDenyWindow:
-    """Simulate a deny sync window becoming active (maintenance window)."""
+    """Simulate a deny sync window becoming active."""
     any project_name in app_projects:
         if app_projects[project_name]["deny_window"] is not None:
             if not app_projects[project_name]["deny_window"]["active"]:
@@ -255,9 +271,7 @@ action RemoveDenyWindow:
 # =============================================================================
 
 action ToggleOrphanedResourceMonitoring:
-    """Enable or disable orphaned resource warning on a project.
-    Orphaned resources are those in a namespace managed by ArgoCD
-    but not tracked by any application."""
+    """Enable or disable orphaned resource warning on a project."""
     any project_name in app_projects:
         any enabled in [True, False]:
             app_projects[project_name]["orphaned_resources_warn"] = enabled
@@ -300,11 +314,15 @@ action CreateApplication:
                                 "sources_count": 1,
                                 "tracking_method": "annotation",
                                 "managed_resources_count": 0,
+                                "image": "v1",
+                                "desired_image": "v1",
+                                "uses_rollout": False,
+                                "rollout_strategy": None,
+                                "managed_by_updater": False,
                             }
 
 action CreateMultiSourceApplication:
-    """Create an Application with multiple sources. Multi-source apps
-    pull manifests from multiple repositories."""
+    """Create an Application with multiple sources."""
     any app_name in unique("multi-app"):
         any project in app_projects:
             any dest_ns in unique("dest-ns"):
@@ -335,7 +353,52 @@ action CreateMultiSourceApplication:
                             "sources_count": 2,
                             "tracking_method": "annotation",
                             "managed_resources_count": 0,
+                            "image": "v1",
+                            "desired_image": "v1",
+                            "uses_rollout": False,
+                            "rollout_strategy": None,
+                            "managed_by_updater": False,
                         }
+
+# =============================================================================
+# Sub-Model Lifecycle: Rollout
+# =============================================================================
+
+action EnableAppRollout:
+    """Enable Argo Rollout on an application.
+    Creates the app_rollout sub-model instance for this app."""
+    any app_name in applications:
+        any strategy in ["canary", "bluegreen"]:
+            if not applications[app_name]["uses_rollout"]:
+                if applications[app_name]["health_status"] in ("Healthy", "Missing"):
+                    applications[app_name]["uses_rollout"] = True
+                    applications[app_name]["rollout_strategy"] = strategy
+
+action DisableAppRollout:
+    """Disable Argo Rollout on an application.
+    Destroys the app_rollout sub-model instance."""
+    any app_name in applications:
+        if applications[app_name]["uses_rollout"]:
+            applications[app_name]["uses_rollout"] = False
+            applications[app_name]["rollout_strategy"] = None
+
+# =============================================================================
+# Sub-Model Lifecycle: Image Updater
+# =============================================================================
+
+action EnableImageUpdater:
+    """Enable Image Updater on an application.
+    Creates the app_image_update sub-model instance for this app."""
+    any app_name in applications:
+        if not applications[app_name]["managed_by_updater"]:
+            applications[app_name]["managed_by_updater"] = True
+
+action DisableImageUpdater:
+    """Disable Image Updater on an application.
+    Destroys the app_image_update sub-model instance."""
+    any app_name in applications:
+        if applications[app_name]["managed_by_updater"]:
+            applications[app_name]["managed_by_updater"] = False
 
 # =============================================================================
 # Sync Options
@@ -347,7 +410,6 @@ action SetSyncOptions:
     any app_name in applications:
         any option in ["server_side_apply", "create_namespace", "replace", "prune_last", "fail_on_shared_resource"]:
             any value in [True, False]:
-                # Enforce mutual exclusivity of Replace and ServerSideApply
                 if option == "replace" and value:
                     if not applications[app_name]["sync_options"]["server_side_apply"]:
                         applications[app_name]["sync_options"][option] = value
@@ -362,9 +424,7 @@ action SetSyncOptions:
 # =============================================================================
 
 action AddResourceHook:
-    """Add a resource hook to an application's manifests.
-    PreSync hooks run before sync. PostSync hooks run after successful sync.
-    SyncFail hooks run when sync fails."""
+    """Add a resource hook to an application's manifests."""
     any app_name in applications:
         any hook_type in ["presync", "postsync", "syncfail"]:
             if hook_type == "presync":
@@ -390,9 +450,7 @@ action RemoveResourceHook:
 # =============================================================================
 
 action SetTrackingMethod:
-    """Set resource tracking method. Annotation tracking (default) uses
-    app.kubernetes.io/instance annotation. Label tracking uses labels.
-    Annotation+label uses both."""
+    """Set resource tracking method."""
     any app_name in applications:
         any method in ["annotation", "label", "annotation+label"]:
             applications[app_name]["tracking_method"] = method
@@ -402,8 +460,7 @@ action SetTrackingMethod:
 # =============================================================================
 
 action SyncApplication:
-    """Trigger a manual sync on an application. Blocked by active deny
-    sync windows unless manual_sync override is set."""
+    """Trigger a manual sync on an application."""
     any app_name in applications:
         if applications[app_name]["sync_status"] in ("OutOfSync", "Unknown"):
             if applications[app_name]["operation_phase"] is None:
@@ -417,8 +474,7 @@ action SyncApplication:
                         applications[app_name]["hook_status"] = "PreSyncRunning"
 
 action SyncWithDenyOverride:
-    """Manual sync that overrides deny window when manual_sync is enabled.
-    Only fires when there IS an active deny window with manual_sync=True."""
+    """Manual sync that overrides deny window when manual_sync is enabled."""
     any app_name in applications:
         if applications[app_name]["sync_status"] in ("OutOfSync", "Unknown"):
             if applications[app_name]["operation_phase"] is None:
@@ -429,18 +485,17 @@ action SyncWithDenyOverride:
                     applications[app_name]["hook_status"] = None
 
 action PreSyncHookCompletes:
-    """PreSync hook finishes successfully, sync proceeds to main phase."""
+    """PreSync hook finishes successfully."""
     any app_name in applications:
         if applications[app_name]["hook_status"] == "PreSyncRunning":
             applications[app_name]["hook_status"] = "PreSyncSucceeded"
 
 action PreSyncHookFails:
-    """PreSync hook fails, blocking the sync operation."""
+    """PreSync hook fails, blocking the sync."""
     any app_name in applications:
         if applications[app_name]["hook_status"] == "PreSyncRunning":
             applications[app_name]["operation_phase"] = "Failed"
             applications[app_name]["hook_status"] = "PreSyncFailed"
-            # SyncFail hooks trigger
             if applications[app_name]["has_syncfail_hook"]:
                 applications[app_name]["hook_status"] = "SyncFailRunning"
 
@@ -448,13 +503,12 @@ action SyncCompletes:
     """A running sync operation completes successfully."""
     any app_name in applications:
         if applications[app_name]["operation_phase"] == "Running":
-            # PreSync must have succeeded (or not exist)
             hook_ok = applications[app_name]["hook_status"] in (None, "PreSyncSucceeded")
             if hook_ok:
                 applications[app_name]["sync_status"] = "Synced"
                 applications[app_name]["health_status"] = "Progressing"
+                applications[app_name]["image"] = applications[app_name]["desired_image"]
                 applications[app_name]["managed_resources_count"] = applications[app_name]["managed_resources_count"] + 1
-                # PostSync hooks run
                 if applications[app_name]["has_postsync_hook"]:
                     applications[app_name]["hook_status"] = "PostSyncRunning"
                     applications[app_name]["operation_phase"] = "Running"
@@ -463,15 +517,14 @@ action SyncCompletes:
                     applications[app_name]["hook_status"] = None
 
 action PostSyncHookCompletes:
-    """PostSync hook finishes, completing the sync cycle."""
+    """PostSync hook finishes."""
     any app_name in applications:
         if applications[app_name]["hook_status"] == "PostSyncRunning":
             applications[app_name]["operation_phase"] = "Succeeded"
             applications[app_name]["hook_status"] = None
 
 action PostSyncHookFails:
-    """PostSync hook fails. The sync itself succeeded but the post-processing
-    failed — operation is marked Failed."""
+    """PostSync hook fails."""
     any app_name in applications:
         if applications[app_name]["hook_status"] == "PostSyncRunning":
             applications[app_name]["operation_phase"] = "Failed"
@@ -485,14 +538,13 @@ action SyncFails:
             if hook_ok:
                 applications[app_name]["operation_phase"] = "Failed"
                 applications[app_name]["sync_status"] = "OutOfSync"
-                # SyncFail hooks trigger
                 if applications[app_name]["has_syncfail_hook"]:
                     applications[app_name]["hook_status"] = "SyncFailRunning"
                 else:
                     applications[app_name]["hook_status"] = None
 
 action SyncFailHookCompletes:
-    """SyncFail hook finishes (informational, does not change operation phase)."""
+    """SyncFail hook finishes."""
     any app_name in applications:
         if applications[app_name]["hook_status"] == "SyncFailRunning":
             applications[app_name]["hook_status"] = None
@@ -516,14 +568,13 @@ action ApplicationDegrades:
             applications[app_name]["health_status"] = "Degraded"
 
 action ApplicationSuspended:
-    """An application enters suspended state (e.g. scaled to zero,
-    CronJob suspended, or manually paused)."""
+    """An application enters suspended state."""
     any app_name in applications:
         if applications[app_name]["health_status"] in ("Healthy", "Progressing"):
             applications[app_name]["health_status"] = "Suspended"
 
 action ApplicationResumed:
-    """A suspended application resumes (scaled back up, unpaused)."""
+    """A suspended application resumes."""
     any app_name in applications:
         if applications[app_name]["health_status"] == "Suspended":
             applications[app_name]["health_status"] = "Progressing"
@@ -558,9 +609,7 @@ action DisableAutoSync:
             applications[app_name]["self_heal"] = False
 
 action AutoSyncTriggered:
-    """Automated sync fires when application is OutOfSync.
-    Blocked by active deny windows (no manual override for auto-sync).
-    Also blocked when an allow window exists but is not active."""
+    """Automated sync fires when application is OutOfSync."""
     any app_name in applications:
         if applications[app_name]["sync_policy"] == "automated":
             if applications[app_name]["sync_status"] == "OutOfSync":
@@ -589,9 +638,8 @@ action SelfHealTriggered:
 # =============================================================================
 
 action DeleteApplication:
-    """Delete an application with cascade (default). Deletes the application
-    AND its managed Kubernetes resources.
-    Cannot delete apps managed by an ApplicationSet."""
+    """Delete an application with cascade (default).
+    Also destroys any app_rollout and app_image_update sub-model instances."""
     any app_name in applications:
         is_managed = False
         for appset_name in app_sets:
@@ -601,9 +649,8 @@ action DeleteApplication:
             del applications[app_name]
 
 action DeleteApplicationNonCascade:
-    """Delete an application WITHOUT cascade. The Application CR is removed
-    but managed Kubernetes resources are orphaned in the cluster.
-    Cannot delete apps managed by an ApplicationSet."""
+    """Delete an application WITHOUT cascade — resources are orphaned.
+    Also destroys any app_rollout and app_image_update sub-model instances."""
     any app_name in applications:
         is_managed = False
         for appset_name in app_sets:
@@ -613,12 +660,50 @@ action DeleteApplicationNonCascade:
             del applications[app_name]
 
 # =============================================================================
+# Gateway Actions — Cross-Model Interactions
+# =============================================================================
+# These actions bridge sub-model state to the parent application dict.
+# They are fired by the explorer to propagate effects between sub-models.
+
+action ImageUpdaterAppliesUpdate:
+    """Gateway: Image Updater sub-model detected an update and wrote it back.
+    This sets the application's desired_image and marks it OutOfSync,
+    which will eventually trigger a sync (and possibly a rollout)."""
+    any app_name in applications:
+        any new_image in ["v2", "v3", "v4"]:
+            if applications[app_name]["managed_by_updater"]:
+                if applications[app_name]["desired_image"] != new_image:
+                    applications[app_name]["desired_image"] = new_image
+                    if applications[app_name]["sync_policy"] == "automated":
+                        applications[app_name]["sync_status"] = "OutOfSync"
+                    else:
+                        applications[app_name]["sync_status"] = "OutOfSync"
+
+action RolloutCompletes:
+    """Gateway: Rollout sub-model signals successful promotion.
+    Updates the application health and image to reflect promotion."""
+    any app_name in applications:
+        if applications[app_name]["uses_rollout"]:
+            if applications[app_name]["health_status"] in ("Progressing", "Suspended"):
+                applications[app_name]["health_status"] = "Healthy"
+                applications[app_name]["image"] = applications[app_name]["desired_image"]
+
+action RolloutAborts:
+    """Gateway: Rollout sub-model signals abort (analysis failure or manual).
+    Reverts image and marks app degraded."""
+    any app_name in applications:
+        if applications[app_name]["uses_rollout"]:
+            if applications[app_name]["health_status"] in ("Progressing", "Suspended"):
+                applications[app_name]["health_status"] = "Degraded"
+                # Revert desired_image to current running image
+                applications[app_name]["desired_image"] = applications[app_name]["image"]
+
+# =============================================================================
 # ApplicationSets
 # =============================================================================
 
 action CreateApplicationSet:
-    """Create an ApplicationSet that generates applications from a template.
-    The generator type determines how many apps are created."""
+    """Create an ApplicationSet that generates applications from a template."""
     any appset_name in unique("appset"):
         any project in app_projects:
             any generator in ["list", "cluster", "git"]:
@@ -633,8 +718,7 @@ action CreateApplicationSet:
                         }
 
 action ApplicationSetGeneratesApp:
-    """An ApplicationSet generates a new application from its template.
-    Generated apps are managed by the ApplicationSet."""
+    """An ApplicationSet generates a new application from its template."""
     any appset_name in app_sets:
         any suffix in ["-dev", "-staging", "-prod"]:
             generated_name = appset_name + suffix
@@ -666,12 +750,16 @@ action ApplicationSetGeneratesApp:
                         "sources_count": 1,
                         "tracking_method": "annotation",
                         "managed_resources_count": 0,
+                        "image": "v1",
+                        "desired_image": "v1",
+                        "uses_rollout": False,
+                        "rollout_strategy": None,
+                        "managed_by_updater": False,
                     }
                     app_sets[appset_name]["generated_apps"].append(generated_name)
 
 action DeleteApplicationSet:
-    """Delete an ApplicationSet. All generated applications are also deleted
-    (cascade behavior)."""
+    """Delete an ApplicationSet. All generated applications are also deleted."""
     any appset_name in app_sets:
         for gen_app in app_sets[appset_name]["generated_apps"]:
             if gen_app in applications:
@@ -679,8 +767,7 @@ action DeleteApplicationSet:
         del app_sets[appset_name]
 
 action SetApplicationSetSyncPolicy:
-    """Set sync policy on an ApplicationSet (controls whether generated apps
-    auto-sync when the template changes)."""
+    """Set sync policy on an ApplicationSet."""
     any appset_name in app_sets:
         any policy in ["manual", "automated"]:
             app_sets[appset_name]["sync_policy"] = policy
@@ -791,8 +878,7 @@ always assertion AppSetGeneratedAppsExist:
     )
 
 always assertion ReplaceAndServerSideApplyExclusive:
-    """Replace and ServerSideApply cannot both be enabled — they are
-    mutually exclusive sync strategies."""
+    """Replace and ServerSideApply cannot both be enabled."""
     return all(
         not (app["sync_options"]["replace"] and app["sync_options"]["server_side_apply"])
         for app in applications.values()
