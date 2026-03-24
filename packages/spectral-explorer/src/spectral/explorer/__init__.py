@@ -2,7 +2,7 @@
 
 from spectral.explorer.builder import build_state_machine
 from spectral.explorer.coverage import CoverageTracker, ExplorationProgress
-from spectral.explorer.model import ModelState
+from spectral.explorer.model import DistributedModelState, ModelState
 from spectral.explorer.smoke import run_smoke_tests
 from spectral.explorer.strategies import nondet_to_strategy, nondets_to_strategies
 from spectral.explorer.validation import (
@@ -13,6 +13,7 @@ from spectral.explorer.validation import (
 
 __all__ = [
     "CoverageTracker",
+    "DistributedModelState",
     "ExplorationProgress",
     "ModelState",
     "build_state_machine",

@@ -2,7 +2,7 @@
 
 import pytest
 
-from spectral.core.project import ProjectConfig, SubModelConfig, SurfaceConfig
+from spectral.core.project import ProcessConfig, ProjectConfig, SubModelConfig, SurfaceConfig
 
 
 class TestProjectConfig:
@@ -385,3 +385,83 @@ instance_var = "name"
         config = ProjectConfig.load(toml)
         sm = config.sub_models["child"]
         assert sm.destroyed_by == "Delete"
+
+    def test_faults_config(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "model.fizz"
+
+[surfaces.cli]
+stubs = "stubs.py"
+
+[faults]
+enabled = ["drop", "partition", "crash", "restart"]
+max_drops = 5
+max_partitions = 3
+max_crashes = 1
+""")
+
+        config = ProjectConfig.load(toml)
+        assert config.faults.enabled == ["drop", "partition", "crash", "restart"]
+        assert config.faults.max_drops == 5
+        assert config.faults.max_partitions == 3
+        assert config.faults.max_crashes == 1
+
+    def test_no_faults_config_defaults_empty(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "model.fizz"
+
+[surfaces.cli]
+stubs = "stubs.py"
+""")
+
+        config = ProjectConfig.load(toml)
+        assert config.faults.enabled == []
+
+    def test_processes_config(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "model.fizz"
+
+[surfaces.cli]
+stubs = "stubs.py"
+
+[processes.hub]
+namespace = "argocd"
+kubeconfig = "~/.kube/hub.yaml"
+
+[processes.hub.surfaces.cli]
+stubs = "hub_stubs.py"
+
+[processes.agent]
+kubeconfig_template = "~/.kube/agent-{id}.yaml"
+
+[processes.agent.surfaces.cli]
+stubs = "agent_stubs.py"
+""")
+
+        config = ProjectConfig.load(toml)
+        assert "hub" in config.processes
+        assert "agent" in config.processes
+        hub = config.processes["hub"]
+        assert hub.params["namespace"] == "argocd"
+        assert hub.params["kubeconfig"] == "~/.kube/hub.yaml"
+        assert "cli" in hub.surfaces
+        assert hub.surfaces["cli"].stubs == "hub_stubs.py"
+
+    def test_no_processes_defaults_empty(self, tmp_path):
+        toml = tmp_path / "spectral.toml"
+        toml.write_text("""\
+[project]
+spec = "model.fizz"
+
+[surfaces.cli]
+stubs = "stubs.py"
+""")
+
+        config = ProjectConfig.load(toml)
+        assert config.processes == {}

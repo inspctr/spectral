@@ -1,0 +1,161 @@
+# spec: argocd_hub_agent.fizz
+#
+# Distributed model of the ArgoCD principal-agent architecture.
+#
+# Models the hub (ArgoCD control plane) communicating with remote cluster
+# agents via channels. This captures the distributed nature of ArgoCD's
+# agent-based deployment model where:
+#
+#   - The Hub manages application definitions and sync requests
+#   - Agents run on remote clusters, apply manifests, and report status
+#   - Communication can be disrupted (network partitions, agent crashes)
+#   - Agents have durable state (applied manifests survive restart)
+#
+# This model is designed to find bugs in:
+#   - Split-brain scenarios (hub and agent disagree on app state)
+#   - Message ordering issues (sync requests arriving out of order)
+#   - Crash recovery (agent restarts with stale state)
+#   - Partition healing (reconciliation after connectivity restored)
+#
+# Use with [faults] config to enable drop, partition, crash, restart.
+
+# =============================================================================
+# Channels
+# =============================================================================
+
+channel sync_requests
+channel status_reports
+
+# =============================================================================
+# Hub Process — ArgoCD Control Plane
+# =============================================================================
+
+process Hub:
+    var apps: dict = {}
+    var agent_status: dict = {}
+    var sync_sequence: int = 0
+
+    action RegisterAgent:
+        """Register a remote cluster agent."""
+        any agent_name in ["east", "west"]:
+            if agent_name not in agent_status:
+                agent_status[agent_name] = {
+                    "connected": True,
+                    "last_seq": 0,
+                }
+                create Agent(agent_name)
+
+    action CreateApp:
+        """Create an application targeting a registered agent's cluster."""
+        any app_name in ["web", "api", "worker"]:
+            any target_agent in agent_status:
+                if app_name not in apps:
+                    apps[app_name] = {
+                        "target": target_agent,
+                        "desired_image": "v1",
+                        "last_synced_image": None,
+                        "sync_status": "OutOfSync",
+                        "health": "Missing",
+                    }
+
+    action RequestSync:
+        """Send a sync request to the agent that owns this app."""
+        any app_name in apps:
+            if apps[app_name]["sync_status"] == "OutOfSync":
+                target = apps[app_name]["target"]
+                if target in agent_status:
+                    sync_sequence = sync_sequence + 1
+                    send sync_requests -> target <- {"app": app_name, "image": apps[app_name]["desired_image"], "seq": sync_sequence}
+                    apps[app_name]["sync_status"] = "Syncing"
+
+    action ProcessStatusReport:
+        """Receive and process a status report from an agent."""
+        receive report from status_reports:
+            app_name = report["app"]
+            if app_name in apps:
+                apps[app_name]["health"] = report["health"]
+                apps[app_name]["last_synced_image"] = report["image"]
+                if report["health"] == "Healthy":
+                    apps[app_name]["sync_status"] = "Synced"
+
+    action UpdateAppImage:
+        """Push a new image version for an application."""
+        any app_name in apps:
+            any new_image in ["v2", "v3"]:
+                if apps[app_name]["desired_image"] != new_image:
+                    apps[app_name]["desired_image"] = new_image
+                    apps[app_name]["sync_status"] = "OutOfSync"
+
+    action DeleteApp:
+        """Delete an application."""
+        any app_name in apps:
+            del apps[app_name]
+
+# =============================================================================
+# Agent Process — Remote Cluster Agent
+# =============================================================================
+
+process Agent(agent_id): symmetric
+    durable var local_apps: dict = {}
+    var reconciling: dict = {}
+
+    action ApplySync:
+        """Receive and apply a sync request from the hub."""
+        receive req from sync_requests:
+            app_name = req["app"]
+            local_apps[app_name] = {
+                "image": req["image"],
+                "status": "Progressing",
+                "seq": req["seq"],
+            }
+            reconciling[app_name] = True
+
+    action ReconcileComplete:
+        """A progressing application becomes healthy after reconciliation."""
+        any app_name in local_apps where local_apps[app_name]["status"] == "Progressing":
+            local_apps[app_name]["status"] = "Healthy"
+            if app_name in reconciling:
+                del reconciling[app_name]
+            send status_reports -> "Hub" <- {"app": app_name, "image": local_apps[app_name]["image"], "health": "Healthy", "agent": agent_id}
+
+    action ReconcileFails:
+        """A progressing application fails to reconcile."""
+        any app_name in local_apps where local_apps[app_name]["status"] == "Progressing":
+            local_apps[app_name]["status"] = "Degraded"
+            if app_name in reconciling:
+                del reconciling[app_name]
+            send status_reports -> "Hub" <- {"app": app_name, "image": local_apps[app_name]["image"], "health": "Degraded", "agent": agent_id}
+
+# =============================================================================
+# Invariants
+# =============================================================================
+
+always assertion SyncStatusValid:
+    """App sync status on hub is always a known value."""
+    valid = {"OutOfSync", "Syncing", "Synced"}
+    for app in Hub.apps.values():
+        if app["sync_status"] not in valid:
+            return False
+    return True
+
+always assertion HealthStatusValid:
+    """App health status on hub is always a known value."""
+    valid = {"Missing", "Healthy", "Progressing", "Degraded"}
+    for app in Hub.apps.values():
+        if app["health"] not in valid:
+            return False
+    return True
+
+always assertion QuiescentConsistency:
+    """When quiescent, hub's synced apps match agent's healthy apps."""
+    if quiescent():
+        for app_name in Hub.apps:
+            app = Hub.apps[app_name]
+            if app["sync_status"] == "Synced":
+                target = app["target"]
+                agent_apps = Agent(target).local_apps
+                if app_name not in agent_apps:
+                    return False
+                if agent_apps[app_name]["image"] != app["last_synced_image"]:
+                    return False
+    return True

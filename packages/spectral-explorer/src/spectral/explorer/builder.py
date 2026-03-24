@@ -41,7 +41,8 @@ from hypothesis.stateful import (
 
 import time
 
-from spectral.core.types import ActionDef, FizzSpec, NondetChoice, ObserveClause, Surface
+from spectral.core.config import FaultConfig
+from spectral.core.types import ActionDef, FizzSpec, NondetChoice, ObserveClause, ProcessDef, Surface
 
 
 def _get_event_loop() -> asyncio.AbstractEventLoop:
@@ -58,7 +59,7 @@ def _get_event_loop() -> asyncio.AbstractEventLoop:
         return loop
 from spectral.driver.base import DriverRegistry
 from spectral.explorer.coverage import CoverageTracker, ExplorationProgress
-from spectral.explorer.model import ModelState, SubModelManager
+from spectral.explorer.model import DistributedModelState, ModelState, SubModelManager
 from spectral.explorer.strategies import is_static_domain, nondets_to_strategies, _reset_unique_counters
 
 
@@ -252,6 +253,7 @@ def build_state_machine(
     sub_models: list[SubModelSpec] | None = None,
     coverage_guided: bool = False,
     progress: ExplorationProgress | None = None,
+    faults: FaultConfig | None = None,
 ) -> type[RuleBasedStateMachine]:
     """Build a Hypothesis RuleBasedStateMachine from a .fizz spec.
 
@@ -263,10 +265,15 @@ def build_state_machine(
         coverage_guided: If True, use hypothesis.target() to maximize
             state-transition coverage across test cases.
         progress: Optional progress reporter for live stats during exploration.
+        faults: Fault configuration for distributed specs.
 
     Returns:
         A RuleBasedStateMachine subclass ready for Hypothesis to run.
     """
+    if spec.is_distributed:
+        return _build_distributed_state_machine(
+            spec, registry, surfaces, coverage_guided, progress, faults,
+        )
     attrs: dict[str, Any] = {}
     sub_models = sub_models or []
     tracker = CoverageTracker() if coverage_guided else None
@@ -419,6 +426,340 @@ def build_state_machine(
     cls._spectral_coverage = tracker  # type: ignore[attr-defined]
     cls._spectral_progress = progress  # type: ignore[attr-defined]
     return cls
+
+
+def _build_distributed_state_machine(
+    spec: FizzSpec,
+    registry: DriverRegistry,
+    surfaces: list[Surface] | None = None,
+    coverage_guided: bool = False,
+    progress: ExplorationProgress | None = None,
+    faults: FaultConfig | None = None,
+) -> type[RuleBasedStateMachine]:
+    """Build a state machine from a distributed .fizz spec.
+
+    Flattens process actions into rules named "Process__Action".
+    Adds fault rules (drop, partition, crash, restart) as configured.
+    Receive-based actions get preconditions checking message availability.
+    """
+    attrs: dict[str, Any] = {}
+    tracker = CoverageTracker() if coverage_guided else None
+    effective_faults = faults or FaultConfig(enabled=[])
+
+    # --- Initialize ---
+
+    def spectral_init(self: Any) -> None:
+        _reset_unique_counters()
+        self._model = DistributedModelState(spec, effective_faults)
+        self._model.initialize()
+        self._registry = registry
+        self._surfaces = surfaces
+        self._step_count = 0
+        self._coverage = tracker
+        self._progress = progress
+
+        if tracker is not None:
+            tracker.reset_case()
+        if progress is not None:
+            progress.on_case_start()
+
+    attrs["spectral_init"] = initialize()(spectral_init)
+
+    # --- Process action rules ---
+
+    for proc_def in spec.processes:
+        for action in proc_def.actions:
+            action_label = f"{proc_def.name}.{action.name}"
+            static_strategies, dynamic_nondets = nondets_to_strategies(action.nondets)
+
+            nondet_vars = {nd.variable for nd in action.nondets}
+            guard_is_state_only = (
+                action.guard is not None
+                and not _guard_references_nondets(action.guard, nondet_vars)
+            )
+            has_choice_guard = action.guard is not None and not guard_is_state_only
+
+            method = _make_distributed_rule(
+                proc_def, action, action_label, registry, surfaces,
+                dynamic_nondets, has_choice_guard,
+            )
+
+            # Precondition: process exists, not crashed, receive has messages, domains non-empty
+            pre_check = _make_distributed_precondition(
+                proc_def, action, action_label, dynamic_nondets, guard_is_state_only,
+            )
+            method = precondition(pre_check)(method)
+
+            ruled = rule(**static_strategies)(method)
+            qualified = f"{proc_def.name}__{action.name}"
+            attrs[qualified] = ruled
+
+    # --- Fault rules ---
+
+    if any(f in effective_faults.enabled for f in ["drop", "partition", "crash", "restart"]):
+        fault_method = _make_fault_rule(effective_faults)
+        fault_pre = _make_fault_precondition()
+        fault_method = precondition(fault_pre)(fault_method)
+        attrs["Fault__action"] = rule()(fault_method)
+
+    # --- Invariants ---
+
+    # Global invariants
+    for inv in spec.invariants:
+        check = _make_distributed_invariant(inv.name)
+        attrs[f"check_{inv.name}"] = invariant()(check)
+
+    # Per-process invariants
+    for proc_def in spec.processes:
+        for inv in proc_def.invariants:
+            check = _make_distributed_invariant(f"{proc_def.name}__{inv.name}")
+            attrs[f"check_{proc_def.name}__{inv.name}"] = invariant()(check)
+
+    # Combined invariant
+    check = _make_distributed_invariant("__all__")
+    attrs["check___all_invariants"] = invariant()(check)
+
+    # --- Teardown ---
+
+    def teardown(self: Any) -> None:
+        if self._coverage is not None:
+            try:
+                target(float(self._coverage.case_coverage()), label="transition_coverage")
+                target(float(self._coverage.new_coverage()), label="new_coverage")
+            except Exception:
+                pass
+            self._coverage.commit_case()
+        if self._progress is not None:
+            self._progress.on_case_end()
+        try:
+            loop = _get_event_loop()
+            if loop.is_closed():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+            loop.run_until_complete(self._registry.teardown_all())
+        except Exception:
+            pass
+
+    attrs["teardown"] = teardown
+
+    import hashlib
+    content_hash = hashlib.md5(spec.source.encode()).hexdigest()[:8]
+    class_name = f"SpectralDistributed_{content_hash}"
+    cls = type(class_name, (RuleBasedStateMachine,), attrs)
+    cls._spectral_coverage = tracker  # type: ignore[attr-defined]
+    cls._spectral_progress = progress  # type: ignore[attr-defined]
+    return cls
+
+
+def _make_distributed_precondition(
+    proc_def: ProcessDef,
+    action: ActionDef,
+    action_label: str,
+    dynamic_nondets: list[NondetChoice],
+    guard_is_state_only: bool,
+) -> Any:
+    """Create a precondition for a distributed process action."""
+    guard_expr = action.guard if guard_is_state_only else None
+
+    def check(self: Any) -> bool:
+        model: DistributedModelState = self._model
+        instance_ids = model._get_instance_ids(proc_def)
+
+        for proc_id in instance_ids:
+            if proc_id in model._crashed:
+                continue
+            proc_state = model._processes.get(proc_id, {})
+
+            # Check receive precondition
+            recv_info = model.detect_receive(action.body)
+            if recv_info:
+                ch_name, _ = recv_info
+                if ch_name not in model._channels or not model._channels[ch_name].can_receive(proc_id):
+                    continue
+
+            # Check dynamic nondet domains
+            env = {**proc_state}
+            if proc_def.parameter:
+                env[proc_def.parameter] = proc_id
+            domains_ok = True
+            for nd in dynamic_nondets:
+                try:
+                    domain = eval(nd.domain_expr, {"__builtins__": __builtins__}, env)
+                    if not list(domain):
+                        domains_ok = False
+                        break
+                except Exception:
+                    domains_ok = False
+                    break
+            if not domains_ok:
+                continue
+
+            # Check state-only guard
+            if guard_expr is not None:
+                try:
+                    if not bool(eval(guard_expr, {"__builtins__": __builtins__}, env)):
+                        continue
+                except Exception:
+                    continue
+
+            return True
+        return False
+
+    return check
+
+
+def _make_distributed_rule(
+    proc_def: ProcessDef,
+    action: ActionDef,
+    action_label: str,
+    registry: DriverRegistry,
+    surfaces: list[Surface] | None,
+    dynamic_nondets: list[NondetChoice],
+    has_choice_guard: bool,
+) -> Any:
+    """Create a rule for a distributed process action."""
+
+    def method(self: Any, **kwargs: Any) -> None:
+        model: DistributedModelState = self._model
+        instance_ids = model._get_instance_ids(proc_def)
+        # Filter to non-crashed instances
+        live = [pid for pid in instance_ids if pid not in model._crashed]
+        assume(len(live) > 0)
+
+        # Pick a random viable instance
+        random.shuffle(live)
+        chosen_pid = None
+        recv_option = None
+
+        recv_info = model.detect_receive(action.body)
+
+        for pid in live:
+            proc_state = model._processes.get(pid, {})
+
+            # Check receive availability
+            if recv_info:
+                ch_name, _ = recv_info
+                if ch_name not in model._channels:
+                    continue
+                options = model._channels[ch_name].receive_options(pid)
+                if not options:
+                    continue
+                recv_option = random.choice(options)
+
+            # Resolve dynamic nondets
+            env = {**proc_state}
+            if proc_def.parameter:
+                env[proc_def.parameter] = pid
+            all_ok = True
+            for nd in dynamic_nondets:
+                try:
+                    domain = eval(nd.domain_expr, {"__builtins__": __builtins__}, env)
+                    domain_list = list(domain)
+                except Exception:
+                    domain_list = []
+                if not domain_list:
+                    all_ok = False
+                    break
+                # Apply where clause
+                if nd.where_clause:
+                    filtered = []
+                    for val in domain_list:
+                        wenv = {**env, nd.variable: val}
+                        try:
+                            if eval(nd.where_clause, {"__builtins__": __builtins__}, wenv):
+                                filtered.append(val)
+                        except Exception:
+                            pass
+                    domain_list = filtered
+                    if not domain_list:
+                        all_ok = False
+                        break
+                kwargs[nd.variable] = random.choice(domain_list)
+
+            if not all_ok:
+                continue
+
+            # Check choice-dependent guard
+            if has_choice_guard and action.guard is not None:
+                guard_env = {**env, **kwargs}
+                try:
+                    guard_ok = bool(eval(action.guard, {"__builtins__": __builtins__}, guard_env))
+                except Exception:
+                    guard_ok = False
+                if not guard_ok:
+                    continue
+
+            chosen_pid = pid
+            break
+
+        assume(chosen_pid is not None)
+
+        model.apply_action(action_label, kwargs, proc_id=chosen_pid, recv_option=recv_option)
+        self._step_count += 1
+
+        if self._coverage is not None:
+            self._coverage.record(action_label, model.state)
+        if self._progress is not None:
+            self._progress.on_action(action_label)
+
+        # Execute stubs
+        stub_kwargs = dict(kwargs)
+        if proc_def.parameter:
+            stub_kwargs[proc_def.parameter] = chosen_pid
+        _execute_stubs(action.name, stub_kwargs, registry, surfaces, self)
+
+    qualified = f"{proc_def.name}__{action.name}"
+    method.__name__ = qualified
+    method.__qualname__ = qualified
+    return method
+
+
+def _make_fault_rule(faults: FaultConfig) -> Any:
+    """Create a single rule that picks a random available fault action."""
+
+    def method(self: Any) -> None:
+        model: DistributedModelState = self._model
+        available = model.fault_labels()
+        assume(len(available) > 0)
+        label = random.choice(available)
+        model.apply_action(label, {})
+        self._step_count += 1
+
+        if self._coverage is not None:
+            self._coverage.record(label, model.state)
+        if self._progress is not None:
+            self._progress.on_action(label)
+
+    method.__name__ = "Fault__action"
+    method.__qualname__ = "Fault__action"
+    return method
+
+
+def _make_fault_precondition() -> Any:
+    """Precondition: at least one fault action is available."""
+
+    def check(self: Any) -> bool:
+        return len(self._model.fault_labels()) > 0
+
+    return check
+
+
+def _make_distributed_invariant(inv_name: str) -> Any:
+    """Create an invariant check for a distributed model."""
+
+    def check(self: Any) -> None:
+        violation = self._model.check_all_invariants()
+        if violation is not None:
+            state = self._model.state
+            msg = (f"Invariant '{violation}' violated after {self._step_count} steps.\n"
+                   f"Model state: {state}")
+            if self._progress is not None:
+                self._progress.on_error(f"Invariant '{violation}' at step {self._step_count}")
+            raise AssertionError(msg)
+
+    check.__name__ = f"check_{inv_name}"
+    check.__qualname__ = f"check_{inv_name}"
+    return check
 
 
 def _make_parent_rule(

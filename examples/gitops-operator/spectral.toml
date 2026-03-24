@@ -7,14 +7,7 @@ stubs = "operator_stubs.py"
 binary = "oc"
 namespace = "openshift-gitops"
 timeout = 120
-
-# Login credentials (uncomment and fill in for your cluster):
-# login_server = "https://api.cluster.example.com:6443"
-# login_user = "kubeadmin"
-# login_password = "secret"
-#
-# Or use token-based login:
-# login_token = "sha256~..."
+kubeconfig = ".kubeconfig"
 
 # Sub-model: each ArgoCD instance follows argocd_instance.fizz
 [sub_models.argocd]

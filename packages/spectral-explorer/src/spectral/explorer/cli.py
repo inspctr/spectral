@@ -77,10 +77,11 @@ def _load_from_project(
         module = load_stubs_module(stubs_path)
         register_stubs(module, registry)
 
-        # Create driver from surface params
+        # Create driver from surface params (resolve relative paths)
         factory = _DRIVER_FACTORIES.get(surface_enum)
         if factory:
-            driver = factory(surface_config.params)
+            params = _resolve_kube_paths(surface_config.params, config.project_dir)
+            driver = factory(params)
             registry.register_driver(surface_enum, driver)
 
     # Load sub-models (recursively)
@@ -131,7 +132,8 @@ def _load_sub_models(
 
             factory = _DRIVER_FACTORIES.get(surface_enum)
             if factory and surface_enum not in registry._drivers:
-                driver = factory(surface_config.params)
+                params = _resolve_kube_paths(surface_config.params, project_dir)
+                driver = factory(params)
                 registry.register_driver(surface_enum, driver)
 
         # Recursively load children
@@ -463,11 +465,17 @@ def explore(
         state_file=state_file,
     )
 
+    # Get fault config from project if available
+    fault_config = None
+    if project_config and project_config.faults and project_config.faults.enabled:
+        fault_config = project_config.faults
+
     machine_cls = build_state_machine(
         spec, registry,
         sub_models=sub_models or None,
         coverage_guided=coverage_guided,
         progress=progress_reporter,
+        faults=fault_config,
     )
 
     # Link tracker to progress reporter
@@ -677,6 +685,16 @@ def cleanup(
 
 
 # --- Helpers ---
+
+
+def _resolve_kube_paths(params: dict[str, Any], project_dir: Path) -> dict[str, Any]:
+    """Resolve kubeconfig path relative to project_dir if it's relative."""
+    if "kubeconfig" in params and params["kubeconfig"]:
+        kc = Path(params["kubeconfig"])
+        if not kc.is_absolute():
+            params = dict(params)
+            params["kubeconfig"] = str(project_dir / kc)
+    return params
 
 
 def _resolve_spec(project: Path | None, spec_file: Path | None) -> FizzSpec:

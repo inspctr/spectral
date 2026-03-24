@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from spectral.core.config import FaultConfig
+
 
 @dataclass
 class SurfaceConfig:
@@ -86,6 +88,19 @@ class SubModelConfig:
 
 
 @dataclass
+class ProcessConfig:
+    """Configuration for a distributed process in spectral.toml.
+
+    Maps a process name to its cluster/surface configuration, enabling
+    multi-cluster testing where each process runs on a different cluster.
+    """
+
+    name: str
+    surfaces: dict[str, SurfaceConfig] = field(default_factory=dict)
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ProjectConfig:
     """Parsed spectral.toml project configuration."""
 
@@ -95,6 +110,8 @@ class ProjectConfig:
     description: str = ""
     params: dict[str, Any] = field(default_factory=dict)
     sub_models: dict[str, SubModelConfig] = field(default_factory=dict)
+    faults: FaultConfig = field(default_factory=lambda: FaultConfig(enabled=[]))
+    processes: dict[str, ProcessConfig] = field(default_factory=dict)
 
     @property
     def spec_path(self) -> Path:
@@ -152,6 +169,13 @@ class ProjectConfig:
         sub_models = _parse_sub_models(data.get("sub_models", {}))
         _check_unique_sub_model_names(sub_models)
 
+        # Parse fault configuration
+        faults_data = data.get("faults", {})
+        faults = _parse_faults(faults_data)
+
+        # Parse process configurations
+        processes = _parse_processes(data.get("processes", {}))
+
         return cls(
             spec=spec,
             surfaces=surfaces,
@@ -159,6 +183,8 @@ class ProjectConfig:
             description=description,
             params=params,
             sub_models=sub_models,
+            faults=faults,
+            processes=processes,
         )
 
 
@@ -226,3 +252,31 @@ def _parse_surfaces(surfaces_data: dict[str, Any]) -> dict[str, SurfaceConfig]:
             params=surface_data,
         )
     return surfaces
+
+
+def _parse_faults(data: dict[str, Any]) -> FaultConfig:
+    """Parse [faults] section from TOML data."""
+    if not data:
+        return FaultConfig(enabled=[])
+    return FaultConfig(
+        enabled=list(data.get("enabled", [])),
+        max_drops=data.get("max_drops", 3),
+        max_partitions=data.get("max_partitions", 2),
+        max_crashes=data.get("max_crashes", 2),
+    )
+
+
+def _parse_processes(data: dict[str, Any]) -> dict[str, ProcessConfig]:
+    """Parse [processes] section from TOML data."""
+    processes: dict[str, ProcessConfig] = {}
+    for name, proc_data in data.items():
+        if not isinstance(proc_data, dict):
+            continue
+        proc_data = dict(proc_data)
+        surfaces = _parse_surfaces(proc_data.pop("surfaces", {}))
+        processes[name] = ProcessConfig(
+            name=name,
+            surfaces=surfaces,
+            params=proc_data,
+        )
+    return processes

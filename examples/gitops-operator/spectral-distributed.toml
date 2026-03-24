@@ -1,0 +1,38 @@
+# spectral-distributed.toml
+#
+# Configuration for distributed ArgoCD hub-agent testing.
+# Uses the distributed process model with channels and fault injection.
+#
+# Usage:
+#   spectral-explore explore examples/gitops-operator/ --spec argocd_hub_agent.fizz --model-only
+#
+# Or with stubs and fault injection:
+#   spectral-explore explore examples/gitops-operator/spectral-distributed.toml
+
+[project]
+spec = "argocd_hub_agent.fizz"
+description = "ArgoCD principal-agent distributed model with fault injection"
+
+[surfaces.cli]
+stubs = "operator_stubs.py"
+binary = "oc"
+namespace = "openshift-gitops"
+
+[faults]
+enabled = ["drop", "partition", "crash", "restart"]
+max_drops = 2
+max_partitions = 1
+max_crashes = 1
+
+[processes.hub]
+namespace = "openshift-gitops"
+# kubeconfig = "~/.kube/hub.yaml"
+
+[processes.hub.surfaces.cli]
+stubs = "operator_stubs.py"
+
+[processes.agent]
+# kubeconfig_template = "~/.kube/agent-{id}.yaml"
+
+[processes.agent.surfaces.cli]
+stubs = "operator_stubs.py"
