@@ -1,6 +1,6 @@
 # Spectral — Project Status
 
-**Last updated:** 2026-03-22
+**Last updated:** 2026-03-24
 
 ---
 
@@ -66,7 +66,8 @@ possible. `unique()` domains are substituted with finite pools during BFS.
 | `bounded.py` | Done | Bounded k-step invariant checking (delegates to Simulator) |
 | `reachability.py` | Done | Action reachability analysis (delegates to Simulator) |
 | `deadlock.py` | Done | Deadlock freedom checking (delegates to Simulator) |
-| `cli.py` | Done | `spectral-check check <file>` with `--bound`, `--timeout`, `--verbose`, `--validate-only` flags |
+| `pluscal.py` | Done | Fizz-to-PlusCal/TLA+ transpiler: centralized + distributed specs, dict/record/list literals, nondets, guards, channels, quiescent invariants |
+| `cli.py` | Done | `spectral-check check <file>` with `--bound`, `--timeout`, `--verbose`, `--validate-only` flags; `spectral-check pluscal <file>` with `--output` |
 
 ### spectral-driver (Instrumentation)
 
@@ -74,8 +75,9 @@ possible. `unique()` domains are substituted with finite pools during BFS.
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `base.py` | Done | `Driver` protocol, `DriverRegistry` (action + observer registration), `BoundAction`, `BoundObserver`, `ObservedState`, `KubeConfig` with `from_surface_params()` factory, login credentials |
-| `kubectl.py` | Done | Async oc/kubectl wrapper: configurable binary, `oc login` (user/password or token), auto-retry on Unauthorized, `CommandRecord` logging, explicit `-n` override support, apply, delete, patch, label, observe, wait_for |
+| `base.py` | Done | `Driver` protocol, `DriverRegistry` (action + observer registration), `BoundAction`, `BoundObserver`, `ObservedState`, `KubeConfig` with `from_surface_params()` factory, `ResourceTracker`, login credentials |
+| `kubectl.py` | Done | Async oc/kubectl wrapper: configurable binary, `oc login` (user/password or token), auto-retry on Unauthorized, `CommandRecord` logging, explicit `-n` override support, isolated kubeconfig, apply, delete, patch, label, observe, wait_for |
+| `playwright.py` | Done | Async Playwright browser driver: `PlaywrightConfig` (from_surface_params), `PlaywrightDriver` (setup/teardown/screenshot/vision_query/vision_verify), `ScreenshotRecord`, LLM vision verification via Claude API |
 | `decorators.py` | Done | `@action_impl(action_name, surface)` and `@observe_impl(model_name, surface)` decorators for stub/observer registration |
 | `loader.py` | Done | `load_stubs_module(path)`, `register_stubs(module, registry)` — discovers and registers both `@action_impl` and `@observe_impl` functions |
 | `snapshots.py` | Done | `SnapshotStore` with K8s-aware diffing (auto-ignores uid, resourceVersion, etc.) |
@@ -87,12 +89,13 @@ possible. `unique()` domains are substituted with finite pools during BFS.
 
 | Module | Status | Description |
 |--------|--------|-------------|
-| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses. Resets unique counters per test run. Optional `coverage_guided=True` records (action, state-region) transitions and feeds coverage metrics to `hypothesis.target()` |
+| `builder.py` | Done | Builds Hypothesis `RuleBasedStateMachine` from `.fizz` spec. Uses `precondition()` for state-only guards and dynamic domain emptiness (AST-based guard analysis), `assume()` only for choice-dependent guards. Sub-model actions flattened as `{sm_name}__{action}` rules with instance-scoped preconditions. `_execute_observations()` polls observer stubs after actions with observe clauses. Resets unique counters per test run. Optional `coverage_guided=True` records (action, state-region) transitions and feeds coverage metrics to `hypothesis.target()`. Action log + command capture for deterministic reproducer output on failure |
+| `findings.py` | Done | Deterministic reproducer output on exploration failure: shell script with exact CLI commands (heredocs for stdin) + markdown report with trace table, command blocks, exit codes. No LLM — all derived from action log and driver command records |
 | `coverage.py` | Done | Coverage tracker for guided exploration. `abstract_state()` reduces model state to coarse-grained regions (bool values, int sign buckets, collection cardinality buckets). `CoverageTracker` tracks per-case and global (action, region) pairs with JSON save/load persistence. `ExplorationProgress` tracks examples, steps, action counts, errors with periodic console reporting, state persistence for suspend/resume |
 | `model.py` | Done | Model state tracker with sub-model support: `ModelState` (initialize, apply_action, check_invariants, notify_sub_models, check_all_invariants), `SubModelInstance` (per-instance state with param injection), `SubModelManager` (instance lifecycle, ready_when gating, param_mapping, cross-instance invariant checking) |
 | `strategies.py` | Done | Translates `NondetChoice` to Hypothesis strategies; splits static vs dynamic domains. `unique()` → counter-based strategy producing `prefix-0`, `prefix-1`, etc. Thread-safe counters reset per test run |
 | `smoke.py` | Done | Roundtrip-based smoke tests. Model-only actions (no stub) update model state and continue without aborting |
-| `validation.py` | Done | Stub parameter validation against spec, roundtrip classification (full/partial/model_only), roundtrip filtering by executability |
+| `validation.py` | Done | Stub parameter validation against spec, roundtrip classification (full/partial/model_only), roundtrip filtering by executability, stub coverage warning for unstubbed actions with parameters |
 | `cli.py` | Done | `spectral-explore roundtrips/smoke/explore` — accepts project dir or explicit --spec/--stubs. Loads sub-models from spectral.toml. Supports `--surface`, `--filter`, `--dry-run`, `--no-validate`, `--show-commands`, `--model-only`, `--coverage`, `--progress-interval`, `--state-dir`, `--resume`. Ctrl+C graceful interruption with state persistence |
 
 ### spectral-modeler (Doc → Model)
@@ -333,26 +336,31 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 
 ## Test Suite
 
-254 tests, all passing.
+441 tests, all passing.
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
 | `tests/unit/test_core/test_types.py` | 7 | Core type construction, `NondetChoice.is_unique` |
-| `tests/unit/test_core/test_project.py` | 13 | ProjectConfig loading: surfaces, sub-models, params |
-| `tests/unit/test_checker/test_parser.py` | 34 | Parser: blocks, guards, nondets, roles, fixtures, observables |
+| `tests/unit/test_core/test_project.py` | 22 | ProjectConfig loading: surfaces, sub-models, params, nested sub-models |
+| `tests/unit/test_checker/test_parser.py` | 34 | Parser: blocks, guards, nondets, roles, fixtures, observables, distributed |
 | `tests/unit/test_checker/test_validator.py` | 36 | Subset validator: allowed/rejected constructs |
 | `tests/unit/test_checker/test_simulator.py` | 21 | Simulator: counter, k8s_operator, gitops_operator, violations, reachability, deadlock, unique() pools |
-| `tests/unit/test_driver/test_base.py` | 10 | Registry, bound actions, config |
+| `tests/unit/test_checker/test_distributed.py` | 40 | Distributed simulator: process model, channels, send/receive, fault injection |
+| `tests/unit/test_checker/test_pluscal.py` | 54 | PlusCal transpiler: expressions, statements, invariants, counter/k8s/distributed specs |
+| `tests/unit/test_driver/test_base.py` | 16 | Registry, bound actions, config, resource tracker |
 | `tests/unit/test_driver/test_decorators.py` | 4 | `@action_impl` decorator metadata |
-| `tests/unit/test_driver/test_kubectl.py` | 22 | Kubectl driver: command building, binary config, login, mocked subprocess |
+| `tests/unit/test_driver/test_kubectl.py` | 22 | Kubectl driver: command building, binary config, login, isolated kubeconfig, mocked subprocess |
+| `tests/unit/test_driver/test_playwright.py` | 33 | PlaywrightDriver: config, screenshots, vision query/verify, setup/teardown, mocked browser |
 | `tests/unit/test_driver/test_loader.py` | 6 | Stubs loading from temp files |
 | `tests/unit/test_driver/test_snapshots.py` | 12 | Snapshot capture, compare, K8s field ignoring |
 | `tests/unit/test_explorer/test_strategies.py` | 12 | Static/dynamic domain splitting, unique() counter strategy |
-| `tests/unit/test_explorer/test_model.py` | 18 | Model state, sub-model instances, sub-model managers, lifecycle notifications |
-| `tests/unit/test_explorer/test_builder.py` | 12 | Hypothesis state machine runs, violation detection, observation pass/fail/skip, unique() unbounded growth |
+| `tests/unit/test_explorer/test_model.py` | 25 | Model state, sub-model instances, sub-model managers, lifecycle notifications |
+| `tests/unit/test_explorer/test_builder.py` | 11 | Hypothesis state machine runs, violation detection, observation pass/fail/skip, unique() unbounded growth |
+| `tests/unit/test_explorer/test_distributed_explorer.py` | 30 | Distributed explorer: process rules, channel operations, fault rules |
 | `tests/unit/test_explorer/test_coverage.py` | 25 | State abstraction, coverage tracker, save/load persistence, ExplorationProgress tracking, coverage-guided builder integration |
 | `tests/unit/test_explorer/test_roundtrips.py` | 9 | Roundtrip extraction from counter and gitops specs |
-| `tests/unit/test_explorer/test_validation.py` | 15 | Stub validation, roundtrip classification, filtering |
+| `tests/unit/test_explorer/test_validation.py` | 15 | Stub validation, roundtrip classification, filtering, stub coverage warnings |
+| `tests/unit/test_explorer/test_findings.py` | 7 | Findings reproducer: directory creation, shell script generation, markdown report |
 
 ---
 
@@ -364,6 +372,7 @@ spectral-explore smoke --spec spec.fizz --stubs stubs.py
 | `tests/fixtures/sample_specs/k8s_operator.fizz` | Kubernetes operator (FooCluster CRUD) |
 | `tests/fixtures/sample_specs/buggy_counter.fizz` | Counter with no upper bound guard (deliberate bug) |
 | `tests/fixtures/sample_specs/gitops_operator.fizz` | OpenShift GitOps Operator: 20 actions, 11 invariants |
+| `tests/fixtures/sample_specs/distributed_ping_pong.fizz` | Distributed ping-pong: 2 processes, channels, quiescent invariant |
 
 ## Example Projects
 
@@ -407,12 +416,12 @@ spectral/
 │   ├── spectral-driver/        # oc/kubectl instrumentation — complete
 │   └── spectral-explorer/      # Hypothesis state machine + sub-models + observation — complete
 ├── tests/
-│   ├── unit/test_core/         # 20 tests
-│   ├── unit/test_checker/      # 91 tests
-│   ├── unit/test_driver/       # 54 tests
-│   ├── unit/test_explorer/     # 91 tests
+│   ├── unit/test_core/         # 29 tests
+│   ├── unit/test_checker/      # 185 tests
+│   ├── unit/test_driver/       # 81 tests
+│   ├── unit/test_explorer/     # 146 tests
 │   ├── integration/            # Empty
-│   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator
+│   └── fixtures/sample_specs/  # counter, k8s_operator, buggy_counter, gitops_operator, distributed_ping_pong
 ├── examples/gitops-operator/   # Split model: operator.fizz + argocd_instance.fizz + stubs + observer
 ├── examples/argo-rollouts/    # rollout.fizz — progressive delivery (canary + blue-green)
 ├── examples/image-updater/    # image_updater.fizz — automatic container image updates
@@ -456,7 +465,7 @@ operator v1.20.0 (March 2026).
 **Hypothesis exploration (unique() names):**
 - Live: 5×5 with stubs — passes (~126s)
 - Names generated: `argocd-0` through `argocd-5`, `ns-0` through `ns-5`
-- Endurance run (previous): 500 examples × 15 steps — ran 7+ hours with zero failures
+- Endurance run: 1135 examples × 20 steps — ran 3h12m, found missing stub bug (CreateMultiSourceApplication), fixed and verified with 167-example re-run (0 errors)
 - Auto-login on Unauthorized kept session alive throughout
 
 **Model-only exploration:**
@@ -465,9 +474,18 @@ operator v1.20.0 (March 2026).
 
 ---
 
+## Recent Additions (March 2026)
+
+- **Distributed process model (Phase 6a-6b)**: Parser, validator, simulator, and explorer support for `process`, `channel`, `send`/`receive`, fault injection (drop, reorder, duplicate, partition, crash, restart)
+- **Fizz-to-PlusCal transpiler**: `spectral-check pluscal` converts .fizz specs to PlusCal/TLA+ for verification with the TLA+ toolbox. Handles centralized + distributed specs, dict/record/list literals, nondets, guards, channel operations, quiescent invariants
+- **PlaywrightDriver**: Browser automation driver with LLM vision verification for WEB_UI surface testing. 19 UI stubs for operator + ArgoCD actions via OpenShift Console and ArgoCD UI
+- **Isolated kubeconfig**: Stubs can use a dedicated kubeconfig for parallel work during exploration
+- **Stub coverage warning**: Validation warns when spec actions with parameters have no registered stubs (model-only execution risk)
+- **Deterministic reproducer output**: On exploration failure, writes `findings/<timestamp>-<action>/` with `reproduce.sh` (shell script with exact CLI commands) and `finding.md` (markdown report with trace table). No LLM — all derived from action log and driver command records
+
 ## Next Steps
 
 1. **Phase 4: Modeler** — LLM-driven generation of `.fizz` specs from operator documentation and CRDs
 2. **Phase 5: End-to-End** — Full pipeline: doc → spec → check → explore → report
-3. **More surfaces** — Add API and UI stubs for cross-surface parity testing
-4. **More stubs** — Add stubs for new ArgoCD model features (sync windows, sync options, hooks, ApplicationSets)
+3. **Cross-surface parity testing** — Run same roundtrips through CLI and UI stubs, compare results
+4. **More stubs** — Add stubs for remaining ArgoCD model features (sync windows, sync options, hooks, ApplicationSets)
