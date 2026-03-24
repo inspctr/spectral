@@ -238,6 +238,37 @@ async def create_application_cli(
     ))
 
 
+@action_impl("CreateMultiSourceApplication", Surface.CLI)
+async def create_multi_source_application_cli(
+    driver: KubectlDriver,
+    instance_name: str,
+    namespace: str,
+    app_name: str,
+    project: str,
+    dest_ns: str,
+) -> ActionResult:
+    """Create an Argo CD Application with multiple sources via oc apply."""
+    return await driver.run("-n", namespace, "apply", "-f", "-", stdin=(
+        f"apiVersion: argoproj.io/v1alpha1\n"
+        f"kind: Application\n"
+        f"metadata:\n"
+        f"  name: {app_name}\n"
+        f"  namespace: {namespace}\n"
+        f"spec:\n"
+        f"  project: {project}\n"
+        f"  sources:\n"
+        f"    - repoURL: https://github.com/example/app.git\n"
+        f"      targetRevision: HEAD\n"
+        f"      path: .\n"
+        f"    - repoURL: https://github.com/example/config.git\n"
+        f"      targetRevision: HEAD\n"
+        f"      path: overlays/prod\n"
+        f"  destination:\n"
+        f"    server: https://kubernetes.default.svc\n"
+        f"    namespace: {dest_ns}\n"
+    ))
+
+
 @action_impl("SyncApplication", Surface.CLI)
 async def sync_application_cli(
     driver: KubectlDriver,

@@ -139,6 +139,19 @@ def validate_stubs_against_spec(
                 error=f"Parameter mismatch for '{action_name}': {'; '.join(parts)}",
             ))
 
+    # Warn about spec actions that have nondets but no registered stubs.
+    # Actions with `any` bindings are typically user-facing and need stubs
+    # to actually execute against the system under test.
+    stubbed_actions = {name for name, _ in registry.all_bindings()}
+    for action_name, nondet_vars in action_nondets.items():
+        if action_name == "Init":
+            continue
+        if action_name not in stubbed_actions and nondet_vars:
+            warnings.append(
+                f"Action '{action_name}' has parameters ({', '.join(nondet_vars)}) "
+                f"but no stub — it will only update model state, not the real system."
+            )
+
     return ValidationReport(mismatches=mismatches, warnings=warnings)
 
 

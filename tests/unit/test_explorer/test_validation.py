@@ -134,8 +134,9 @@ class TestValidateStubsAgainstSpec:
 
         report = validate_stubs_against_spec(spec, registry)
         assert report.ok  # warnings don't fail
-        assert len(report.warnings) == 1
-        assert "DoSomething" in report.warnings[0]
+        assert any("DoSomething" in w for w in report.warnings)
+        # Also warns about unstubbed actions with nondets (Increment, Decrement)
+        assert any("no stub" in w for w in report.warnings)
 
     def test_multiple_nondets(self):
         source = """\

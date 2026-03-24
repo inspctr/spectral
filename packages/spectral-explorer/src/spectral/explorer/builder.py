@@ -43,6 +43,7 @@ import time
 
 from spectral.core.config import FaultConfig
 from spectral.core.types import ActionDef, FizzSpec, NondetChoice, ObserveClause, ProcessDef, Surface
+from spectral.explorer.findings import ActionStep, CommandStep, write_finding
 
 
 def _get_event_loop() -> asyncio.AbstractEventLoop:
@@ -297,6 +298,7 @@ def build_state_machine(
         self._step_count = 0
         self._coverage = tracker
         self._progress = progress
+        self._action_log: list[ActionStep] = []
 
         if tracker is not None:
             tracker.reset_case()
@@ -457,6 +459,7 @@ def _build_distributed_state_machine(
         self._step_count = 0
         self._coverage = tracker
         self._progress = progress
+        self._action_log: list[ActionStep] = []
 
         if tracker is not None:
             tracker.reset_case()
@@ -706,7 +709,15 @@ def _make_distributed_rule(
         stub_kwargs = dict(kwargs)
         if proc_def.parameter:
             stub_kwargs[proc_def.parameter] = chosen_pid
-        _execute_stubs(action.name, stub_kwargs, registry, surfaces, self)
+        qualified_action = f"{proc_def.name}__{action.name}"
+        step = ActionStep(action=qualified_action, kwargs=dict(stub_kwargs))
+        try:
+            step.commands = _execute_stubs(action.name, stub_kwargs, registry, surfaces, self)
+        except AssertionError:
+            self._action_log.append(step)
+            _write_finding_from_log(self)
+            raise
+        self._action_log.append(step)
 
     qualified = f"{proc_def.name}__{action.name}"
     method.__name__ = qualified
@@ -813,7 +824,14 @@ def _make_parent_rule(
             self._model.notify_sub_models(action.name, kwargs)
 
         # Execute through real system
-        _execute_stubs(action.name, kwargs, registry, surfaces, self)
+        step = ActionStep(action=action.name, kwargs=dict(kwargs))
+        try:
+            step.commands = _execute_stubs(action.name, kwargs, registry, surfaces, self)
+        except AssertionError:
+            self._action_log.append(step)
+            _write_finding_from_log(self)
+            raise
+        self._action_log.append(step)
 
         # Verify observations if declared
         if action.observe and observables:
@@ -902,7 +920,15 @@ def _make_sub_model_rule(
 
         # Execute through real system
         stub_kwargs = {**leaf.params, **kwargs}
-        _execute_stubs(action.name, stub_kwargs, registry, surfaces, self)
+        qualified_action = "__".join(sm_path + [action.name])
+        step = ActionStep(action=qualified_action, kwargs=dict(stub_kwargs))
+        try:
+            step.commands = _execute_stubs(action.name, stub_kwargs, registry, surfaces, self)
+        except AssertionError:
+            self._action_log.append(step)
+            _write_finding_from_log(self)
+            raise
+        self._action_log.append(step)
 
         # Verify observations if declared
         if action.observe and sm_spec and sm_spec.observables:
@@ -922,28 +948,76 @@ def _make_sub_model_rule(
     return method
 
 
+def _write_finding_from_log(machine: Any) -> None:
+    """Write a finding from the state machine's action log on failure.
+
+    Called when _execute_stubs raises an AssertionError. Determines the
+    output directory from the machine's progress reporter or defaults to cwd.
+    """
+    from pathlib import Path
+    import traceback
+
+    action_log: list[ActionStep] = getattr(machine, "_action_log", [])
+    if not action_log:
+        return
+
+    failing_step = action_log[-1]
+    error_message = ""
+    # Extract error from the current exception context
+    import sys
+    exc = sys.exc_info()[1]
+    if exc:
+        error_message = str(exc)
+
+    # Determine output directory
+    progress = getattr(machine, "_progress", None)
+    if progress and hasattr(progress, "state_file") and progress.state_file:
+        output_dir = progress.state_file.parent.parent
+    else:
+        output_dir = Path(".")
+
+    try:
+        finding_dir = write_finding(
+            output_dir=output_dir,
+            action_log=action_log,
+            error_message=error_message,
+            failing_action=failing_step.action,
+        )
+        import sys as _sys
+        print(f"\nFinding written to: {finding_dir}", file=_sys.stderr)
+    except Exception:
+        pass  # Don't let finding output failures mask the real error
+
+
 def _execute_stubs(
     action_name: str,
     kwargs: dict[str, Any],
     registry: DriverRegistry,
     surfaces: list[Surface] | None,
     machine: Any,
-) -> None:
+) -> list[CommandStep]:
     """Execute action stubs through the driver registry.
 
     Filters kwargs to only include parameters the stub actually accepts,
     so sub-model instance params (e.g. namespace) don't cause TypeErrors
     when passed to stubs that don't declare them.
+
+    Returns a list of CommandSteps recorded from CLI drivers during execution.
     """
+    commands: list[CommandStep] = []
     available = registry.surfaces_for(action_name)
     if not available:
-        return
+        return commands
 
     target_surfaces = surfaces if surfaces else available
     for surface in target_surfaces:
         if surface not in available:
             continue
         bound = registry.get(action_name, surface)
+
+        # Snapshot command log length before execution
+        driver = registry._drivers.get(surface)
+        log_before = len(driver.command_log) if hasattr(driver, "command_log") else 0
 
         # Filter kwargs to match stub signature
         sig = inspect.signature(bound.impl)
@@ -960,10 +1034,24 @@ def _execute_stubs(
         result = _get_event_loop().run_until_complete(
             bound(**filtered)
         )
+
+        # Capture new commands from driver log
+        if hasattr(driver, "command_log"):
+            for rec in driver.command_log[log_before:]:
+                commands.append(CommandStep(
+                    command=rec.command,
+                    stdin=rec.stdin,
+                    returncode=rec.returncode,
+                    stdout=rec.stdout,
+                    stderr=rec.stderr,
+                ))
+
         if not result.success:
             raise AssertionError(
                 f"Action {action_name} failed on {surface.value}: {result.error}"
             )
+
+    return commands
 
 
 def _execute_observations(
