@@ -9,6 +9,16 @@ namespace = "openshift-gitops"
 timeout = 120
 kubeconfig = ".kubeconfig"
 
+[surfaces.ui]
+stubs = "operator_ui_stubs.py"
+# url = "https://console-openshift-console.apps.example.com"
+# login_url = "https://oauth-openshift.apps.example.com/login"
+# login_user = "kubeadmin"
+# login_password = "..."
+# headless = true
+# vision_enabled = false
+# vision_api_key = ""
+
 # Sub-model: each ArgoCD instance follows argocd_instance.fizz
 [sub_models.argocd]
 spec = "argocd_instance.fizz"
@@ -22,6 +32,13 @@ params = {namespace = "ns"}
 stubs = "argocd_stubs.py"
 binary = "oc"
 # server_template = "https://{instance_name}-server-{namespace}.apps.cluster.example.com"
+
+[sub_models.argocd.surfaces.ui]
+stubs = "argocd_ui_stubs.py"
+# url = "https://openshift-gitops-server-openshift-gitops.apps.example.com"
+# console_url = "https://console-openshift-console.apps.example.com"
+# headless = true
+# vision_enabled = false
 
 # Per-app rollout sub-model (nested under argocd)
 [sub_models.argocd.sub_models.app_rollout]
