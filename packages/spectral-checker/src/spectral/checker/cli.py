@@ -8,6 +8,7 @@ import click
 
 from spectral.checker.bounded import BoundedChecker
 from spectral.checker.parser import FizzParser
+from spectral.checker.pluscal import transpile
 from spectral.checker.simulator import Simulator
 from spectral.checker.validator import validate_spec
 from spectral.core.config import CheckerConfig
@@ -83,3 +84,21 @@ def check(spec_file: Path, bound: int, timeout: int, verbose: bool, validate_onl
                 click.echo(f"  State: {ds}")
 
     raise SystemExit(0 if result.valid else 1)
+
+
+@main.command()
+@click.argument("spec_file", type=click.Path(exists=True, path_type=Path))
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=None,
+              help="Output .tla file (default: stdout).")
+def pluscal(spec_file: Path, output: Path | None) -> None:
+    """Transpile a .fizz spec to PlusCal/TLA+."""
+    parser = FizzParser()
+    spec = parser.parse_file(str(spec_file))
+
+    tla_source = transpile(spec)
+
+    if output:
+        output.write_text(tla_source)
+        click.echo(f"Wrote {output}")
+    else:
+        click.echo(tla_source, nl=False)
