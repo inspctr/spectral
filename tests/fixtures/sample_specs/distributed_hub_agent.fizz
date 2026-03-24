@@ -1,0 +1,59 @@
+# spec: distributed_hub_agent.fizz
+#
+# Hub-agent model for testing dynamic process creation, durable state,
+# symmetric processes, and fault handling.
+
+channel sync_requests
+channel status_reports
+
+process Hub:
+    var apps: dict = {}
+    var agent_status: dict = {}
+
+    action CreateApp:
+        any app_name in ["app-a", "app-b"]:
+            if app_name not in apps:
+                apps[app_name] = {"image": "v1", "seq": 1, "dirty": True}
+
+    action UpdateApp:
+        any app in apps where apps[app]["dirty"] == False:
+            any new_image in ["v1", "v2"]:
+                apps[app]["image"] = new_image
+                apps[app]["seq"] = apps[app]["seq"] + 1
+                apps[app]["dirty"] = True
+
+    action SyncApp:
+        any app in apps where apps[app]["dirty"]:
+            any agent in agent_status where agent_status[agent] == "Connected":
+                send sync_requests -> agent <- {"app": app, "image": apps[app]["image"], "seq": apps[app]["seq"]}
+                apps[app]["dirty"] = False
+
+    action RegisterAgent:
+        any name in ["agent-0", "agent-1"]:
+            if name not in agent_status:
+                agent_status[name] = "Connected"
+                create Agent(name)
+
+    action ProcessStatus:
+        receive msg from status_reports:
+            if msg["app"] in apps:
+                apps[msg["app"]]["last_status"] = msg["status"]
+
+process Agent(agent_id): symmetric
+    durable var local_apps: dict = {}
+    var cache: dict = {}
+
+    action ReceiveSync:
+        receive msg from sync_requests:
+            if msg["app"] not in local_apps or local_apps[msg["app"]]["seq"] < msg["seq"]:
+                local_apps[msg["app"]] = {"image": msg["image"], "seq": msg["seq"], "status": "Synced"}
+                send status_reports -> "Hub" <- {"app": msg["app"], "status": "Synced", "agent": agent_id}
+
+always assertion SequenceMonotonicity:
+    # Agents should never have a higher seq than hub
+    for agent_id in Hub.agent_status:
+        for app in Agent(agent_id).local_apps:
+            if app in Hub.apps:
+                if Agent(agent_id).local_apps[app]["seq"] > Hub.apps[app]["seq"]:
+                    return False
+    return True

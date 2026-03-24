@@ -1,0 +1,38 @@
+# spec: distributed_ping_pong.fizz
+#
+# Simple distributed model for testing: two processes exchange messages.
+# Sender sends a ping, Receiver responds with pong.
+
+channel pings
+channel pongs
+
+process Sender:
+    var sent: int = 0
+    var received_pongs: int = 0
+
+    action SendPing:
+        if sent < 3:
+            send pings -> "Receiver" <- {"seq": sent}
+            sent = sent + 1
+
+    action ReceivePong:
+        receive msg from pongs:
+            received_pongs = received_pongs + 1
+
+process Receiver:
+    var received_pings: int = 0
+
+    action ReceivePing:
+        receive msg from pings:
+            received_pings = received_pings + 1
+            send pongs -> "Sender" <- {"ack": msg["seq"]}
+
+# Global invariant — pongs never exceed pings
+always assertion PongsNeverExceedPings:
+    return Receiver.received_pings <= Sender.sent
+
+# Quiescence invariant — after all messages delivered, counts match
+always assertion EventuallyConsistent:
+    if quiescent():
+        return Sender.received_pongs == Sender.sent and Receiver.received_pings == Sender.sent
+    return True

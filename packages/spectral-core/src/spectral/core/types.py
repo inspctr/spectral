@@ -16,10 +16,11 @@ class Surface(Enum):
 
 @dataclass
 class NondetChoice:
-    """A nondeterministic choice binding from `any x in expr`."""
+    """A nondeterministic choice binding from `any x in expr [where cond]`."""
 
     variable: str
     domain_expr: str
+    where_clause: str | None = None
 
     @property
     def is_unique(self) -> bool:
@@ -116,6 +117,44 @@ class ActionStub:
 
 
 @dataclass
+class VarDef:
+    """A state variable declaration, optionally marked as durable."""
+
+    name: str
+    init_expr: str
+    durable: bool = False
+
+
+@dataclass
+class ChannelDef:
+    """A named message channel between processes."""
+
+    name: str
+    ordered: bool = False
+
+
+@dataclass
+class ProcessDef:
+    """A process (actor) definition in a distributed .fizz spec.
+
+    Singleton processes have no parameter. Parameterized processes
+    (dynamic membership) have a parameter name for instance identity.
+    """
+
+    name: str
+    parameter: str | None = None
+    symmetric: bool = False
+    variables: list[VarDef] = field(default_factory=list)
+    actions: list[ActionDef] = field(default_factory=list)
+    invariants: list[InvariantDef] = field(default_factory=list)
+    observables: set[str] = field(default_factory=set)
+
+    @property
+    def is_parameterized(self) -> bool:
+        return self.parameter is not None
+
+
+@dataclass
 class FizzSpec:
     """Parsed .fizz specification — the central interchange type."""
 
@@ -126,3 +165,10 @@ class FizzSpec:
     roles: list[RoleDef] = field(default_factory=list)
     state_vars: dict[str, str] = field(default_factory=dict)
     observables: set[str] = field(default_factory=set)
+    processes: list[ProcessDef] = field(default_factory=list)
+    channels: list[ChannelDef] = field(default_factory=list)
+
+    @property
+    def is_distributed(self) -> bool:
+        """True if this spec uses the distributed process model."""
+        return len(self.processes) > 0

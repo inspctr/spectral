@@ -7,12 +7,15 @@ import textwrap
 
 from spectral.core.types import (
     ActionDef,
+    ChannelDef,
     FizzSpec,
     InitBlock,
     InvariantDef,
     NondetChoice,
     ObserveClause,
+    ProcessDef,
     RoleDef,
+    VarDef,
 )
 
 # Block header patterns (must appear at column 0)
@@ -29,12 +32,46 @@ _OBSERVABLE_RE = re.compile(
     r"^observable\s*:"
 )
 
+# Distributed process model patterns (column 0)
+_PROCESS_RE = re.compile(
+    r"^process\s+(?P<name>\w+)"
+    r"(?:\((?P<param>\w+)\))?"
+    r"(?:\s*:\s*(?P<modifier>\w+))?\s*:?\s*$"
+)
+_CHANNEL_RE = re.compile(
+    r"^channel\s+(?P<name>\w+)(?:\s*:\s*(?P<modifier>\w+))?\s*$"
+)
+
 # Inside action bodies
+# Matches: any var in expr:  OR  any var in expr where condition:
 _ANY_RE = re.compile(
-    r"^(?P<indent>\s*)any\s+(?P<var>\w+)\s+in\s+(?P<expr>.+)\s*:\s*$"
+    r"^(?P<indent>\s*)any\s+(?P<var>\w+)\s+in\s+(?P<expr>.+?)"
+    r"(?:\s+where\s+(?P<where>.+?))?\s*:\s*$"
 )
 _OBSERVE_RE = re.compile(
     r"^\s*observe\s+(?P<vars>.+?)\s+within\s+(?P<timeout>\d+)(?P<unit>[sm])\s*$"
+)
+
+# Inside process bodies (indented)
+_DURABLE_VAR_RE = re.compile(
+    r"^\s*durable\s+var\s+(?P<name>\w+)\s*(?::\s*\w+)?\s*=\s*(?P<expr>.+)$"
+)
+_VAR_RE = re.compile(
+    r"^\s*var\s+(?P<name>\w+)\s*(?::\s*\w+)?\s*=\s*(?P<expr>.+)$"
+)
+
+# Send/receive/create/destroy in action bodies (parsed as pseudo-statements)
+_SEND_RE = re.compile(
+    r"^\s*send\s+(?P<channel>\w+)\s*->\s*(?P<target>.+?)\s*<-\s*(?P<msg>.+)$"
+)
+_RECEIVE_RE = re.compile(
+    r"^\s*receive\s+(?P<var>\w+)\s+from\s+(?P<channel>\w+)\s*:\s*$"
+)
+_CREATE_RE = re.compile(
+    r"^\s*create\s+(?P<process>\w+)\((?P<arg>.+)\)\s*$"
+)
+_DESTROY_RE = re.compile(
+    r"^\s*destroy\s+(?P<process>\w+)\((?P<arg>.+)\)\s*$"
 )
 
 
@@ -167,6 +204,29 @@ class FizzParser:
                 "line_num": line_num,
             }
 
+        m = _PROCESS_RE.match(line)
+        if m:
+            modifier = (m.group("modifier") or "").strip()
+            return {
+                "type": "process",
+                "name": m.group("name"),
+                "parameter": m.group("param"),
+                "symmetric": modifier == "symmetric",
+                "body_lines": [],
+                "line_num": line_num,
+            }
+
+        m = _CHANNEL_RE.match(line)
+        if m:
+            modifier = (m.group("modifier") or "").strip()
+            return {
+                "type": "channel",
+                "name": m.group("name"),
+                "ordered": modifier == "ordered",
+                "body_lines": [],
+                "line_num": line_num,
+            }
+
         return None
 
     def _build_spec(
@@ -178,6 +238,8 @@ class FizzParser:
         roles: list[RoleDef] = []
         state_vars: dict[str, str] = {}
         observables: set[str] = set()
+        processes: list[ProcessDef] = []
+        channels: list[ChannelDef] = []
         init: InitBlock | None = None
 
         for block in blocks:
@@ -191,6 +253,22 @@ class FizzParser:
             elif btype == "observable":
                 body_lines: list[str] = block["body_lines"]  # type: ignore[assignment]
                 observables = self._extract_observables(body_lines)
+
+            elif btype == "channel":
+                channels.append(ChannelDef(
+                    name=block["name"],  # type: ignore[arg-type]
+                    ordered=bool(block.get("ordered", False)),
+                ))
+
+            elif btype == "process":
+                body_lines = block["body_lines"]  # type: ignore[assignment]
+                proc = self._parse_process_body(
+                    name=block["name"],  # type: ignore[arg-type]
+                    parameter=block.get("parameter"),  # type: ignore[arg-type]
+                    symmetric=bool(block.get("symmetric", False)),
+                    body_lines=body_lines,
+                )
+                processes.append(proc)
 
             elif btype == "action":
                 name: str = block["name"]  # type: ignore[assignment]
@@ -254,6 +332,144 @@ class FizzParser:
             roles=roles,
             state_vars=state_vars,
             observables=observables,
+            processes=processes,
+            channels=channels,
+        )
+
+    def _parse_process_body(
+        self,
+        name: str,
+        parameter: str | None,
+        symmetric: bool,
+        body_lines: list[str],
+    ) -> ProcessDef:
+        """Parse the body of a process block into variables, actions, invariants, and observables."""
+        variables: list[VarDef] = []
+        sub_blocks: list[dict[str, object]] = []
+        observables: set[str] = set()
+
+        # Separate var declarations from nested blocks (actions, assertions, observable)
+        # Process body lines are indented — we need to identify sub-blocks within them
+        current_sub: dict[str, object] | None = None
+        pending_var_lines: list[str] = []
+
+        for line in body_lines:
+            if not line.strip():
+                if current_sub is not None:
+                    sub_body = current_sub["body_lines"]
+                    assert isinstance(sub_body, list)
+                    sub_body.append(line)
+                continue
+
+            # Check for indented block headers within the process
+            stripped = line.strip()
+
+            # Variable declarations (var / durable var)
+            m = _DURABLE_VAR_RE.match(line)
+            if m and current_sub is None:
+                variables.append(VarDef(
+                    name=m.group("name"),
+                    init_expr=m.group("expr").strip(),
+                    durable=True,
+                ))
+                continue
+
+            m = _VAR_RE.match(line)
+            if m and current_sub is None:
+                variables.append(VarDef(
+                    name=m.group("name"),
+                    init_expr=m.group("expr").strip(),
+                    durable=False,
+                ))
+                continue
+
+            # Check for sub-block headers (action, assertion, observable)
+            # These are indented relative to the process but act as block headers
+            m = _ACTION_RE.match(stripped)
+            if m and line[0].isspace():
+                if current_sub is not None:
+                    sub_blocks.append(current_sub)
+                prefix = (m.group("prefix") or "").strip()
+                current_sub = {
+                    "type": "action",
+                    "name": m.group("name"),
+                    "atomic": prefix == "atomic",
+                    "fair": prefix == "fair",
+                    "body_lines": [],
+                    "line_num": 0,
+                }
+                continue
+
+            m = _ASSERTION_RE.match(stripped)
+            if m and line[0].isspace():
+                if current_sub is not None:
+                    sub_blocks.append(current_sub)
+                current_sub = {
+                    "type": "assertion",
+                    "name": m.group("name"),
+                    "body_lines": [],
+                    "line_num": 0,
+                }
+                continue
+
+            m = _OBSERVABLE_RE.match(stripped)
+            if m and line[0].isspace():
+                if current_sub is not None:
+                    sub_blocks.append(current_sub)
+                current_sub = {
+                    "type": "observable",
+                    "body_lines": [],
+                    "line_num": 0,
+                }
+                continue
+
+            # Body line of current sub-block
+            if current_sub is not None:
+                sub_body = current_sub["body_lines"]
+                assert isinstance(sub_body, list)
+                sub_body.append(line)
+
+        if current_sub is not None:
+            sub_blocks.append(current_sub)
+
+        # Build actions and invariants from sub-blocks
+        proc_actions: list[ActionDef] = []
+        proc_invariants: list[InvariantDef] = []
+
+        for sb in sub_blocks:
+            sb_type = sb["type"]
+            sb_lines: list[str] = sb["body_lines"]  # type: ignore[assignment]
+            sb_text = self._clean_body(sb_lines)
+
+            if sb_type == "action":
+                sb_name: str = sb["name"]  # type: ignore[assignment]
+                nondets, guard, remaining = self._extract_nondets_and_guard(sb_text)
+                observe_clauses, remaining = self._extract_observe_clauses(remaining)
+                proc_actions.append(ActionDef(
+                    name=sb_name,
+                    atomic=bool(sb.get("atomic", False)),
+                    fair=bool(sb.get("fair", False)),
+                    nondets=nondets,
+                    guard=guard,
+                    body=remaining,
+                    observe=observe_clauses,
+                ))
+            elif sb_type == "assertion":
+                proc_invariants.append(InvariantDef(
+                    name=sb["name"],  # type: ignore[arg-type]
+                    body=sb_text,
+                ))
+            elif sb_type == "observable":
+                observables = self._extract_observables(sb_lines)
+
+        return ProcessDef(
+            name=name,
+            parameter=parameter,
+            symmetric=symmetric,
+            variables=variables,
+            actions=proc_actions,
+            invariants=proc_invariants,
+            observables=observables,
         )
 
     def _clean_body(self, body_lines: list[str]) -> str:
@@ -307,9 +523,11 @@ class FizzParser:
         while lines:
             m = _ANY_RE.match(lines[0])
             if m:
+                where = m.group("where")
                 nondets.append(NondetChoice(
                     variable=m.group("var"),
                     domain_expr=m.group("expr").strip(),
+                    where_clause=where.strip() if where else None,
                 ))
                 # The rest of the body is indented under this `any` — dedent it
                 rest = lines[1:]

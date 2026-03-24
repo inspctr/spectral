@@ -39,6 +39,12 @@ ALLOWED_BUILTINS = frozenset({
     "sorted", "min", "max", "abs", "int", "float", "bool", "str",
     "enumerate", "zip", "reversed", "sum",
     "unique",
+    "quiescent",  # distributed: check if all channels empty and no faults
+})
+
+# Process lifecycle and channel functions allowed in action bodies
+ALLOWED_PROCESS_BUILTINS = frozenset({
+    "create", "destroy", "_send",
 })
 
 # Methods allowed on collection objects
@@ -72,8 +78,9 @@ class ValidationResult:
 class SubsetValidator(ast.NodeVisitor):
     """Validates that Python AST stays within the transpilable subset."""
 
-    def __init__(self) -> None:
+    def __init__(self, extra_allowed: frozenset[str] | None = None) -> None:
         self.errors: list[ValidationError] = []
+        self._extra_allowed = extra_allowed or frozenset()
 
     def validate(self, source: str, context: str = "") -> ValidationResult:
         """Validate a code string. context is used in error messages (e.g. 'action CreateCluster')."""
@@ -210,7 +217,8 @@ class SubsetValidator(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         if isinstance(node.func, ast.Name):
-            if node.func.id not in ALLOWED_BUILTINS:
+            allowed = ALLOWED_BUILTINS | ALLOWED_PROCESS_BUILTINS | self._extra_allowed
+            if node.func.id not in allowed:
                 self._reject(node, f"call to '{node.func.id}()' is not allowed; "
                              f"only {sorted(ALLOWED_BUILTINS)} are permitted")
                 return
@@ -304,6 +312,78 @@ class SubsetValidator(ast.NodeVisitor):
             self.visit(child)
 
 
+def _preprocess_distributed_body(body: str) -> str:
+    """Transform send/receive/create/destroy syntax to valid Python for AST validation.
+
+    Converts:
+        send ch -> target <- msg       →  _send("ch", target, msg)
+        receive var from ch:           →  if True:  (body remains indented under it)
+        create ProcessName(id)         →  create(id)
+        destroy ProcessName(id)        →  destroy(id)
+    """
+    import re
+    lines = body.split("\n")
+    result = []
+    for line in lines:
+        # Transform send
+        m = re.match(r"^(\s*)send\s+(\w+)\s*->\s*(.+?)\s*<-\s*(.+)$", line)
+        if m:
+            indent, ch, target, msg = m.groups()
+            result.append(f'{indent}_send("{ch}", {target}, {msg})')
+            continue
+
+        # Transform receive to if True: (preserves the indented block structure)
+        m = re.match(r"^(\s*)receive\s+(\w+)\s+from\s+(\w+)\s*:", line)
+        if m:
+            indent, var, ch = m.groups()
+            result.append(f"{indent}if True:  # receive {var} from {ch}")
+            continue
+
+        # Transform create ProcessName(arg) → create(arg)
+        m = re.match(r"^(\s*)create\s+\w+\((.+)\)\s*$", line)
+        if m:
+            indent, arg = m.groups()
+            result.append(f"{indent}create({arg})")
+            continue
+
+        # Transform destroy ProcessName(arg) → destroy(arg)
+        m = re.match(r"^(\s*)destroy\s+\w+\((.+)\)\s*$", line)
+        if m:
+            indent, arg = m.groups()
+            result.append(f"{indent}destroy({arg})")
+            continue
+
+        result.append(line)
+
+    return "\n".join(result)
+
+
+def _preprocess_invariant_body(body: str, process_names: list[str]) -> str:
+    """Transform cross-process references in invariant bodies to valid Python.
+
+    Converts:
+        ProcessName.var        →  _proc_ProcessName.var  (for singleton)
+        ProcessName(id).var    →  _proc_ProcessName(id).var  (for parameterized)
+        quiescent()            →  quiescent()  (already valid)
+    """
+    # Process names that appear as function calls in invariants need to be
+    # allowlisted. We transform them to _proc_ prefixed names to avoid
+    # conflicts with builtins validation.
+    result = body
+    for pname in process_names:
+        # Replace ProcessName( with _proc_ProcessName( for parameterized access
+        result = result.replace(f"{pname}(", f"_proc_{pname}(")
+        # Replace ProcessName. with _proc_ProcessName. for singleton access
+        # but not when it's already been prefixed
+        import re
+        result = re.sub(
+            rf"(?<![_\w]){pname}\.",
+            f"_proc_{pname}.",
+            result,
+        )
+    return result
+
+
 def validate_spec(spec: object) -> ValidationResult:
     """Validate all action and invariant bodies in a FizzSpec.
 
@@ -313,21 +393,43 @@ def validate_spec(spec: object) -> ValidationResult:
     from spectral.core.types import FizzSpec
     assert isinstance(spec, FizzSpec)
 
-    validator = SubsetValidator()
+    is_distributed = spec.is_distributed
+    extra = frozenset(f"_proc_{p.name}" for p in spec.processes) if is_distributed else frozenset()
+    validator = SubsetValidator(extra_allowed=extra)
     all_errors: list[ValidationError] = []
 
-    for action in spec.actions:
-        if action.body:
-            result = validator.validate(action.body, context=f"action {action.name}")
-            all_errors.extend(result.errors)
-        if action.guard:
-            # Guards are expressions, wrap in a return to make them parseable as statements
-            result = validator.validate(f"__guard__ = {action.guard}", context=f"guard of action {action.name}")
-            all_errors.extend(result.errors)
+    def _validate_actions(actions: list, context_prefix: str = "") -> None:
+        for action in actions:
+            ctx = f"{context_prefix}action {action.name}" if context_prefix else f"action {action.name}"
+            if action.body:
+                body = _preprocess_distributed_body(action.body) if is_distributed else action.body
+                result = validator.validate(body, context=ctx)
+                all_errors.extend(result.errors)
+            if action.guard:
+                result = validator.validate(
+                    f"__guard__ = {action.guard}",
+                    context=f"guard of {ctx}",
+                )
+                all_errors.extend(result.errors)
 
-    for inv in spec.invariants:
-        if inv.body:
-            result = validator.validate(inv.body, context=f"invariant {inv.name}")
-            all_errors.extend(result.errors)
+    process_names = [p.name for p in spec.processes]
+
+    def _validate_invariants(invariants: list, context_prefix: str = "") -> None:
+        for inv in invariants:
+            ctx = f"{context_prefix}invariant {inv.name}" if context_prefix else f"invariant {inv.name}"
+            if inv.body:
+                body = _preprocess_invariant_body(inv.body, process_names) if is_distributed else inv.body
+                result = validator.validate(body, context=ctx)
+                all_errors.extend(result.errors)
+
+    # Validate top-level actions and invariants
+    _validate_actions(spec.actions)
+    _validate_invariants(spec.invariants)
+
+    # Validate process-scoped actions and invariants
+    for proc in spec.processes:
+        prefix = f"process {proc.name}: "
+        _validate_actions(proc.actions, context_prefix=prefix)
+        _validate_invariants(proc.invariants, context_prefix=prefix)
 
     return ValidationResult(valid=len(all_errors) == 0, errors=all_errors)
