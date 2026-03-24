@@ -13,6 +13,7 @@ from spectral.driver.base import (
 )
 from spectral.driver.decorators import action_impl, observe_impl
 from spectral.driver.kubectl import KubectlDriver
+from spectral.driver.playwright import PlaywrightConfig, PlaywrightDriver
 from spectral.driver.snapshots import SnapshotStore
 
 __all__ = [
@@ -23,6 +24,8 @@ __all__ = [
     "KubeConfig",
     "KubectlDriver",
     "ObservedState",
+    "PlaywrightConfig",
+    "PlaywrightDriver",
     "ResourceTracker",
     "SnapshotStore",
     "Surface",

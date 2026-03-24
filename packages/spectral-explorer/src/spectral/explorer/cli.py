@@ -29,6 +29,7 @@ from spectral.core.project import ProjectConfig
 from spectral.core.types import FizzSpec, Surface
 from spectral.driver.base import DriverRegistry, KubeConfig
 from spectral.driver.kubectl import KubectlDriver
+from spectral.driver.playwright import PlaywrightConfig, PlaywrightDriver
 from spectral.driver.loader import load_stubs_module, register_stubs
 from spectral.explorer.builder import SubModelSpec
 
@@ -45,6 +46,7 @@ _SURFACE_MAP: dict[str, Surface] = {
 # Map surface enum to driver factory
 _DRIVER_FACTORIES: dict[Surface, Any] = {
     Surface.CLI: lambda params: KubectlDriver(KubeConfig.from_surface_params(params)),
+    Surface.WEB_UI: lambda params: PlaywrightDriver(PlaywrightConfig.from_surface_params(params)),
 }
 
 
